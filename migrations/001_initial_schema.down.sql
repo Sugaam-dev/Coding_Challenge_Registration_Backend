@@ -1,0 +1,21 @@
+-- 001_initial_schema.down.sql
+DROP TABLE IF EXISTS contact_inquiries;
+DROP TABLE IF EXISTS analytics_events;
+DROP TABLE IF EXISTS idempotency_records;
+DROP TABLE IF EXISTS audit_logs;
+DROP TABLE IF EXISTS notifications;
+DROP TABLE IF EXISTS registration_status_history;
+DROP TABLE IF EXISTS payment_attempts;
+DROP TABLE IF EXISTS payments;
+DROP TABLE IF EXISTS registration_drafts;
+DROP TABLE IF EXISTS participants;
+DROP TABLE IF EXISTS registrations;
+DROP TABLE IF EXISTS teams;
+DROP TABLE IF EXISTS challenges;
+DROP TABLE IF EXISTS event_settings;
+DROP TABLE IF EXISTS events;
+DROP TABLE IF EXISTS admin_sessions;
+DROP TABLE IF EXISTS admin_users;
+DROP TABLE IF EXISTS otp_verifications;
+DROP TABLE IF EXISTS user_sessions;
+DROP TABLE IF EXISTS users;

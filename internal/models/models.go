@@ -1,0 +1,225 @@
+package models
+
+import (
+	"encoding/json"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+type User struct {
+	ID            uuid.UUID `json:"id"`
+	Email         string    `json:"email"`
+	FullName      string    `json:"full_name,omitempty"`
+	Phone         string    `json:"phone,omitempty"`
+	EmailVerified bool      `json:"email_verified"`
+	CreatedAt     time.Time `json:"created_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
+}
+
+type SessionInfo struct {
+	ID           uuid.UUID  `json:"id"`
+	UserAgent    string     `json:"user_agent"`
+	IPAddress    string     `json:"ip_address"`
+	CreatedAt    time.Time  `json:"created_at"`
+	LastActivity time.Time  `json:"last_activity"`
+	ExpiresAt    time.Time  `json:"expires_at"`
+	RevokedAt    *time.Time `json:"revoked_at,omitempty"`
+	IsCurrent    bool       `json:"is_current,omitempty"`
+}
+
+type AdminRole string
+
+const (
+	RoleSuperAdmin      AdminRole = "super_admin"
+	RoleEventManager    AdminRole = "event_manager"
+	RoleFinanceManager  AdminRole = "finance_manager"
+	RoleReadOnlyAnalyst AdminRole = "read_only_analyst"
+)
+
+type AdminUser struct {
+	ID           uuid.UUID  `json:"id"`
+	Email        string     `json:"email"`
+	FullName     string     `json:"full_name"`
+	PasswordHash string     `json:"-"`
+	Role         AdminRole  `json:"role"`
+	IsActive     bool       `json:"is_active"`
+	MFAEnabled   bool       `json:"mfa_enabled"`
+	LastLoginAt  *time.Time `json:"last_login_at,omitempty"`
+	CreatedAt    time.Time  `json:"created_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
+}
+
+type Event struct {
+	ID                   uuid.UUID       `json:"id"`
+	Slug                 string          `json:"slug"`
+	Name                 string          `json:"name"`
+	Organiser            string          `json:"organiser"`
+	Tagline              string          `json:"tagline"`
+	Description          string          `json:"description"`
+	IsRegistrationOpen   bool            `json:"is_registration_open"`
+	RegistrationCapacity *int            `json:"registration_capacity,omitempty"`
+	RegistrationDeadline *time.Time      `json:"registration_deadline,omitempty"`
+	EventStartDate       *time.Time      `json:"event_start_date,omitempty"`
+	FinaleDate           *time.Time      `json:"finale_date,omitempty"`
+	FinaleVenue          *string         `json:"finale_venue,omitempty"`
+	SoloFeeINR           int             `json:"solo_fee_inr"`
+	Team2FeeINR          int             `json:"team2_fee_inr"`
+	Team4FeeINR          int             `json:"team4_fee_inr"`
+	PrizePoolTotalINR    int             `json:"prize_pool_total_inr"`
+	PrizePoolConfirmed   bool            `json:"prize_pool_confirmed"`
+	Prizes               json.RawMessage `json:"prizes"`
+	FAQs                 json.RawMessage `json:"faqs"`
+	ContactEmail         *string         `json:"contact_email,omitempty"`
+	ContactPhone         *string         `json:"contact_phone,omitempty"`
+	SocialLinks          json.RawMessage `json:"social_links"`
+	AnnouncementBanner   *string         `json:"announcement_banner,omitempty"`
+	RefundPolicy         *string         `json:"refund_policy,omitempty"`
+	TermsVersion         string          `json:"terms_version"`
+	PrivacyVersion       string          `json:"privacy_version"`
+	UpdatedAt            time.Time       `json:"updated_at"`
+}
+
+type Challenge struct {
+	ID                   uuid.UUID       `json:"id"`
+	EventID              uuid.UUID       `json:"event_id"`
+	Slug                 string          `json:"slug"`
+	Code                 string          `json:"code"`
+	Sector               string          `json:"sector"`
+	Title                string          `json:"title"`
+	ShortSummary         string          `json:"short_summary"`
+	ProblemStatement     string          `json:"problem_statement"`
+	WhatToBuild          json.RawMessage `json:"what_to_build"`
+	ExpectedFeatures     json.RawMessage `json:"expected_features"`
+	LiveDemoScenario     json.RawMessage `json:"live_demo_scenario"`
+	ExpectedSocialImpact string          `json:"expected_social_impact"`
+	ImportantNotes       *string         `json:"important_notes,omitempty"`
+	Deliverables         json.RawMessage `json:"deliverables"`
+	AccentColor          string          `json:"accent_color"`
+	SortOrder            int             `json:"sort_order"`
+	IsActive             bool            `json:"is_active"`
+}
+
+type Team struct {
+	ID                 uuid.UUID       `json:"id"`
+	EventID            uuid.UUID       `json:"event_id"`
+	Name               string          `json:"name"`
+	PrimaryLanguages   json.RawMessage `json:"primary_languages"`
+	TechnicalSkills    json.RawMessage `json:"technical_skills"`
+	TechStack          json.RawMessage `json:"tech_stack"`
+	GitHubURL          string          `json:"github_url,omitempty"`
+	LinkedInURL        string          `json:"linkedin_url,omitempty"`
+	TechnicalInterests string          `json:"technical_interests,omitempty"`
+	CreatedAt          time.Time       `json:"created_at"`
+}
+
+type Participant struct {
+	ID                  uuid.UUID  `json:"id"`
+	RegistrationID      uuid.UUID  `json:"registration_id"`
+	UserID              *uuid.UUID `json:"user_id,omitempty"`
+	FullName            string     `json:"full_name"`
+	Email               string     `json:"email"`
+	Phone               string     `json:"phone"`
+	ParticipantCategory string     `json:"participant_category"`
+	CollegeName         string     `json:"college_name,omitempty"`
+	Degree              string     `json:"degree,omitempty"`
+	Branch              string     `json:"branch,omitempty"`
+	CurrentYearOfStudy  string     `json:"current_year_of_study,omitempty"`
+	GraduationYear      *int       `json:"graduation_year,omitempty"`
+	CollegeCity         string     `json:"college_city,omitempty"`
+	CollegeState        string     `json:"college_state,omitempty"`
+	Organisation        string     `json:"organisation,omitempty"`
+	Designation         string     `json:"designation,omitempty"`
+	ExperienceYears     *float64   `json:"experience_years,omitempty"`
+	IndustryDomain      string     `json:"industry_domain,omitempty"`
+	CurrentOccupation   string     `json:"current_occupation,omitempty"`
+	PrimarySkills       []string   `json:"primary_skills,omitempty"`
+	TechnicalBackground string     `json:"technical_background,omitempty"`
+	PortfolioURL        string     `json:"portfolio_url,omitempty"`
+	GitHubURL           string     `json:"github_url,omitempty"`
+	LinkedInURL         string     `json:"linkedin_url,omitempty"`
+	City                string     `json:"city"`
+	State               string     `json:"state"`
+	Country             string     `json:"country"`
+	IsTeamLeader        bool       `json:"is_team_leader"`
+	CreatedAt           time.Time  `json:"created_at"`
+}
+
+type Registration struct {
+	ID                 uuid.UUID     `json:"id"`
+	RegistrationCode   string        `json:"registration_code"`
+	EventID            uuid.UUID     `json:"event_id"`
+	ChallengeID        uuid.UUID     `json:"challenge_id"`
+	ChallengeSlug      string        `json:"challenge_slug,omitempty"`
+	ChallengeTitle     string        `json:"challenge_title,omitempty"`
+	ChallengeSector    string        `json:"challenge_sector,omitempty"`
+	RegistrationType   string        `json:"registration_type"`
+	TeamSize           int           `json:"team_size"`
+	TeamID             *uuid.UUID    `json:"team_id,omitempty"`
+	TeamName           string        `json:"team_name,omitempty"`
+	TeamLeaderUserID   uuid.UUID     `json:"team_leader_user_id"`
+	TeamLeaderEmail    string        `json:"team_leader_email"`
+	TotalAmount        int           `json:"total_amount"`
+	Currency           string        `json:"currency"`
+	RegistrationStatus string        `json:"registration_status"`
+	PaymentStatus      string        `json:"payment_status"`
+	ConsentAccurate    bool          `json:"consent_accurate"`
+	ConsentRules       bool          `json:"consent_rules"`
+	ConsentTerms       bool          `json:"consent_terms"`
+	ConsentPrivacy     bool          `json:"consent_privacy"`
+	ConsentVersion     string        `json:"consent_version,omitempty"`
+	ConsentAcceptedAt  *time.Time    `json:"consent_accepted_at,omitempty"`
+	ConfirmedAt        *time.Time    `json:"confirmed_at,omitempty"`
+	CreatedAt          time.Time     `json:"created_at"`
+	UpdatedAt          time.Time     `json:"updated_at"`
+	Team               *Team         `json:"team,omitempty"`
+	Participants       []Participant `json:"participants,omitempty"`
+	Payments           []Payment     `json:"payments,omitempty"`
+}
+
+type RegistrationDraft struct {
+	ID                   uuid.UUID       `json:"id"`
+	DraftToken           string          `json:"draft_token"`
+	UserID               *uuid.UUID      `json:"user_id,omitempty"`
+	Email                string          `json:"email"`
+	EventID              uuid.UUID       `json:"event_id"`
+	CurrentStep          int             `json:"current_step"`
+	RegistrationType     *string         `json:"registration_type,omitempty"`
+	ChallengeID          *uuid.UUID      `json:"challenge_id,omitempty"`
+	Payload              json.RawMessage `json:"payload"`
+	LinkedRegistrationID *uuid.UUID      `json:"linked_registration_id,omitempty"`
+	Status               string          `json:"status"`
+	ExpiresAt            time.Time       `json:"expires_at"`
+	CreatedAt            time.Time       `json:"created_at"`
+	UpdatedAt            time.Time       `json:"updated_at"`
+}
+
+type Payment struct {
+	ID                uuid.UUID  `json:"id"`
+	RegistrationID    uuid.UUID  `json:"registration_id"`
+	OrderID           string     `json:"order_id"`
+	TransactionID     string     `json:"transaction_id,omitempty"`
+	Amount            int        `json:"amount"`
+	Currency          string     `json:"currency"`
+	Provider          string     `json:"provider"`
+	PaymentStatus     string     `json:"payment_status"`
+	ProviderReference string     `json:"provider_reference,omitempty"`
+	ProviderSessionID string     `json:"provider_session_id,omitempty"`
+	FailureReason     string     `json:"failure_reason,omitempty"`
+	VerifiedAt        *time.Time `json:"verified_at,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
+}
+
+type AuditLog struct {
+	ID           uuid.UUID       `json:"id"`
+	ActorType    string          `json:"actor_type"`
+	ActorID      *uuid.UUID      `json:"actor_id,omitempty"`
+	ActorEmail   string          `json:"actor_email,omitempty"`
+	Action       string          `json:"action"`
+	ResourceType string          `json:"resource_type"`
+	ResourceID   string          `json:"resource_id,omitempty"`
+	Details      json.RawMessage `json:"details"`
+	IPAddress    string          `json:"ip_address,omitempty"`
+	CreatedAt    time.Time       `json:"created_at"`
+}

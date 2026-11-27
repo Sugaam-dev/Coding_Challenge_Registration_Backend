@@ -1,0 +1,678 @@
+package services
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/mail"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/pmrg/code-for-society/backend/internal/auth"
+	"github.com/pmrg/code-for-society/backend/internal/config"
+	"github.com/pmrg/code-for-society/backend/internal/database"
+	"github.com/pmrg/code-for-society/backend/internal/models"
+	"github.com/pmrg/code-for-society/backend/internal/notifications"
+)
+
+var (
+	ErrInvalidEmail       = errors.New("invalid email address")
+	ErrOTPCooldown        = errors.New("please wait before requesting another verification code")
+	ErrOTPInvalid         = errors.New("invalid or expired verification code")
+	ErrOTPMaxAttempts     = errors.New("maximum verification attempts exceeded; please request a new code")
+	ErrInvalidCredentials = errors.New("invalid email or password")
+	ErrRefreshReuse       = errors.New("refresh token reuse detected; session family revoked")
+	ErrRefreshInvalid     = errors.New("invalid or expired refresh token")
+	ErrSessionNotFound    = errors.New("session not found")
+	ErrAdminDisabled      = errors.New("admin account is disabled")
+)
+
+type AuthTokens struct {
+	AccessToken  string
+	RefreshToken string
+	SessionID    uuid.UUID
+}
+
+type SendOTPResult struct {
+	DeliveryStatus string `json:"delivery_status"`
+	CooldownSecs   int    `json:"cooldown_seconds"`
+	DevOTP         string `json:"dev_otp,omitempty"`
+}
+
+type AuthService struct {
+	pool   *pgxpool.Pool
+	cache  database.CacheStore
+	cfg    *config.Config
+	notif  *notifications.Service
+	audit  *AuditService
+	logger *slog.Logger
+}
+
+func NewAuthService(pool *pgxpool.Pool, cache database.CacheStore, cfg *config.Config, notif *notifications.Service, audit *AuditService, logger *slog.Logger) *AuthService {
+	return &AuthService{
+		pool:   pool,
+		cache:  cache,
+		cfg:    cfg,
+		notif:  notif,
+		audit:  audit,
+		logger: logger,
+	}
+}
+
+func NormalizeEmail(raw string) (string, error) {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" || len(trimmed) > 254 {
+		return "", ErrInvalidEmail
+	}
+	parsed, err := mail.ParseAddress(trimmed)
+	if err != nil || strings.ToLower(parsed.Address) != trimmed {
+		return "", ErrInvalidEmail
+	}
+	return trimmed, nil
+}
+
+// BootstrapAdmin creates an initial super_admin if admin_users is empty and env vars are provided.
+func (s *AuthService) BootstrapAdmin(ctx context.Context) error {
+	if s.cfg.BootstrapAdminEmail == "" || s.cfg.BootstrapAdminPassword == "" {
+		return nil
+	}
+	var count int
+	if err := s.pool.QueryRow(ctx, "SELECT COUNT(*) FROM admin_users").Scan(&count); err != nil {
+		return err
+	}
+	if count > 0 {
+		return nil
+	}
+	email, err := NormalizeEmail(s.cfg.BootstrapAdminEmail)
+	if err != nil {
+		return err
+	}
+	hash, err := auth.HashPassword(s.cfg.BootstrapAdminPassword)
+	if err != nil {
+		return err
+	}
+	_, err = s.pool.Exec(ctx, `
+		INSERT INTO admin_users (email, full_name, password_hash, role, is_active)
+		VALUES ($1, $2, $3, 'super_admin', TRUE)
+	`, email, s.cfg.BootstrapAdminName, hash)
+	if err != nil {
+		return err
+	}
+	s.logger.Info("bootstrapped initial super_admin account", "email", email)
+	return nil
+}
+
+func (s *AuthService) SendParticipantOTP(ctx context.Context, rawEmail, fullName, ip string) (*SendOTPResult, error) {
+	email, err := NormalizeEmail(rawEmail)
+	if err != nil {
+		return nil, err
+	}
+
+	// Enforce per-email resend cooldown using Redis/memory store.
+	cooldownKey := "otp:cooldown:" + email
+	if _, exists, _ := s.cache.Get(ctx, cooldownKey); exists {
+		return nil, ErrOTPCooldown
+	}
+
+	otp, err := auth.GenerateOTP()
+	if err != nil {
+		return nil, fmt.Errorf("generate otp: %w", err)
+	}
+	otpHash := auth.HashToken(email + ":" + otp)
+	expiresAt := time.Now().UTC().Add(time.Duration(s.cfg.OTPTTLMinutes) * time.Minute)
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Invalidate previous unconsumed OTPs for this email & purpose so only latest is active.
+	_, err = tx.Exec(ctx, `
+		UPDATE otp_verifications
+		SET consumed_at = NOW()
+		WHERE LOWER(email) = $1 AND purpose = 'participant_login' AND consumed_at IS NULL
+	`, email)
+	if err != nil {
+		return nil, err
+	}
+
+	_, err = tx.Exec(ctx, `
+		INSERT INTO otp_verifications (email, purpose, otp_hash, max_attempts, expires_at, ip_address)
+		VALUES ($1, 'participant_login', $2, $3, $4, $5)
+	`, email, otpHash, s.cfg.OTPMaxAttempts, expiresAt, ip)
+	if err != nil {
+		return nil, err
+	}
+
+	// Upsert participant user record if fullName was supplied during register flow.
+	if strings.TrimSpace(fullName) != "" {
+		_, err = tx.Exec(ctx, `
+			INSERT INTO users (email, full_name)
+			VALUES ($1, $2)
+			ON CONFLICT (email) DO UPDATE SET
+				full_name = COALESCE(NULLIF(EXCLUDED.full_name, ''), users.full_name),
+				updated_at = NOW()
+		`, email, strings.TrimSpace(fullName))
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+
+	_ = s.cache.Set(ctx, cooldownKey, "1", time.Duration(s.cfg.OTPResendCooldownSecs)*time.Second)
+
+	sendRes := s.notif.SendTemplate(ctx, email, fullName, notifications.TplOTPVerification, map[string]string{
+		"otp":         otp,
+		"ttl_minutes": fmt.Sprintf("%d", s.cfg.OTPTTLMinutes),
+	})
+
+	res := &SendOTPResult{
+		DeliveryStatus: sendRes.DeliveryStatus,
+		CooldownSecs:   s.cfg.OTPResendCooldownSecs,
+	}
+	if s.cfg.AppEnv == "development" && s.cfg.EmailProvider == "console" {
+		s.logger.Info("development_otp_generated", "email", email, "otp", otp)
+		res.DevOTP = otp
+	}
+	return res, nil
+}
+
+func (s *AuthService) VerifyParticipantOTP(ctx context.Context, rawEmail, otpCode, fullName, phone, ip, ua string) (*models.User, *AuthTokens, error) {
+	email, err := NormalizeEmail(rawEmail)
+	if err != nil {
+		return nil, nil, err
+	}
+	otpCode = strings.TrimSpace(otpCode)
+	if len(otpCode) != 6 {
+		return nil, nil, ErrOTPInvalid
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var otpID uuid.UUID
+	var expectedHash string
+	var attempts, maxAttempts int
+	var expiresAt time.Time
+	err = tx.QueryRow(ctx, `
+		SELECT id, otp_hash, attempts, max_attempts, expires_at
+		FROM otp_verifications
+		WHERE LOWER(email) = $1 AND purpose = 'participant_login' AND consumed_at IS NULL
+		ORDER BY created_at DESC
+		LIMIT 1
+		FOR UPDATE
+	`, email).Scan(&otpID, &expectedHash, &attempts, &maxAttempts, &expiresAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil, ErrOTPInvalid
+		}
+		return nil, nil, err
+	}
+
+	if time.Now().UTC().After(expiresAt) {
+		_, _ = tx.Exec(ctx, "UPDATE otp_verifications SET consumed_at = NOW() WHERE id = $1", otpID)
+		_ = tx.Commit(ctx)
+		return nil, nil, ErrOTPInvalid
+	}
+	if attempts >= maxAttempts {
+		return nil, nil, ErrOTPMaxAttempts
+	}
+
+	providedHash := auth.HashToken(email + ":" + otpCode)
+	if providedHash != expectedHash {
+		_, err = tx.Exec(ctx, "UPDATE otp_verifications SET attempts = attempts + 1 WHERE id = $1", otpID)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return nil, nil, err
+		}
+		if attempts+1 >= maxAttempts {
+			return nil, nil, ErrOTPMaxAttempts
+		}
+		return nil, nil, ErrOTPInvalid
+	}
+
+	// Consume OTP atomically (single-use).
+	_, err = tx.Exec(ctx, "UPDATE otp_verifications SET consumed_at = NOW() WHERE id = $1", otpID)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var user models.User
+	var dbName, dbPhone *string
+	err = tx.QueryRow(ctx, `
+		INSERT INTO users (email, full_name, phone, email_verified)
+		VALUES ($1, NULLIF($2, ''), NULLIF($3, ''), TRUE)
+		ON CONFLICT (email) DO UPDATE SET
+			email_verified = TRUE,
+			full_name = COALESCE(NULLIF(EXCLUDED.full_name, ''), users.full_name),
+			phone = COALESCE(NULLIF(EXCLUDED.phone, ''), users.phone),
+			updated_at = NOW()
+		RETURNING id, email, full_name, phone, email_verified, created_at, updated_at
+	`, email, strings.TrimSpace(fullName), strings.TrimSpace(phone)).Scan(
+		&user.ID, &user.Email, &dbName, &dbPhone, &user.EmailVerified, &user.CreatedAt, &user.UpdatedAt,
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	if dbName != nil {
+		user.FullName = *dbName
+	}
+	if dbPhone != nil {
+		user.Phone = *dbPhone
+	}
+
+	tokens, err := s.createParticipantSessionTx(ctx, tx, user.ID, user.Email, uuid.New(), ip, ua)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, nil, err
+	}
+
+	s.audit.Log(ctx, "user", &user.ID, user.Email, "participant_otp_login", "user_session", tokens.SessionID.String(), map[string]string{"method": "email_otp"}, ip, ua)
+	return &user, tokens, nil
+}
+
+func (s *AuthService) createParticipantSessionTx(ctx context.Context, tx pgx.Tx, userID uuid.UUID, email string, familyID uuid.UUID, ip, ua string) (*AuthTokens, error) {
+	refreshRaw, err := auth.GenerateSecureToken(32)
+	if err != nil {
+		return nil, err
+	}
+	refreshHash := auth.HashToken(refreshRaw)
+	sessionID := uuid.New()
+	expiresAt := time.Now().UTC().Add(s.cfg.RefreshTokenTTL)
+
+	_, err = tx.Exec(ctx, `
+		INSERT INTO user_sessions (id, user_id, refresh_token_hash, session_family_id, user_agent, ip_address, expires_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+	`, sessionID, userID, refreshHash, familyID, ua, ip, expiresAt)
+	if err != nil {
+		return nil, err
+	}
+
+	accessToken, err := auth.IssueAccessToken(s.cfg.JWTAccessSecret, s.cfg.JWTAccessTTL, userID, email, auth.ActorParticipant, "participant", sessionID)
+	if err != nil {
+		return nil, err
+	}
+
+	return &AuthTokens{
+		AccessToken:  accessToken,
+		RefreshToken: refreshRaw,
+		SessionID:    sessionID,
+	}, nil
+}
+
+// RefreshParticipantSession rotates the refresh token atomically and detects token reuse.
+func (s *AuthService) RefreshParticipantSession(ctx context.Context, refreshRaw, ip, ua string) (*models.User, *AuthTokens, error) {
+	if refreshRaw == "" {
+		return nil, nil, ErrRefreshInvalid
+	}
+	tokenHash := auth.HashToken(refreshRaw)
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var sessID, userID, familyID uuid.UUID
+	var expiresAt time.Time
+	var revokedAt *time.Time
+	var email string
+	var fullName, phone *string
+	var emailVerified bool
+	var createdAt, updatedAt time.Time
+
+	err = tx.QueryRow(ctx, `
+		SELECT s.id, s.user_id, s.session_family_id, s.expires_at, s.revoked_at,
+		       u.email, u.full_name, u.phone, u.email_verified, u.created_at, u.updated_at
+		FROM user_sessions s
+		JOIN users u ON u.id = s.user_id
+		WHERE s.refresh_token_hash = $1
+		FOR UPDATE OF s
+	`, tokenHash).Scan(&sessID, &userID, &familyID, &expiresAt, &revokedAt,
+		&email, &fullName, &phone, &emailVerified, &createdAt, &updatedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil, ErrRefreshInvalid
+		}
+		return nil, nil, err
+	}
+
+	// Token Reuse Detection: if a revoked token is presented again, revoke the whole family!
+	if revokedAt != nil {
+		_, _ = tx.Exec(ctx, `
+			UPDATE user_sessions
+			SET revoked_at = COALESCE(revoked_at, NOW()),
+			    revoked_reason = COALESCE(revoked_reason, 'refresh_token_reuse_detected')
+			WHERE session_family_id = $1
+		`, familyID)
+		_ = tx.Commit(ctx)
+		s.audit.Log(ctx, "user", &userID, email, "refresh_token_reuse_detected", "session_family", familyID.String(), map[string]string{"session_id": sessID.String()}, ip, ua)
+		return nil, nil, ErrRefreshReuse
+	}
+
+	if time.Now().UTC().After(expiresAt) {
+		_, _ = tx.Exec(ctx, `UPDATE user_sessions SET revoked_at = NOW(), revoked_reason = 'expired' WHERE id = $1`, sessID)
+		_ = tx.Commit(ctx)
+		return nil, nil, ErrRefreshInvalid
+	}
+
+	// Revoke current token and issue rotated replacement in the same family.
+	_, err = tx.Exec(ctx, `
+		UPDATE user_sessions
+		SET revoked_at = NOW(), revoked_reason = 'rotated', last_activity = NOW()
+		WHERE id = $1
+	`, sessID)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	tokens, err := s.createParticipantSessionTx(ctx, tx, userID, email, familyID, ip, ua)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, nil, err
+	}
+
+	user := &models.User{
+		ID:            userID,
+		Email:         email,
+		EmailVerified: emailVerified,
+		CreatedAt:     createdAt,
+		UpdatedAt:     updatedAt,
+	}
+	if fullName != nil {
+		user.FullName = *fullName
+	}
+	if phone != nil {
+		user.Phone = *phone
+	}
+	return user, tokens, nil
+}
+
+func (s *AuthService) IsParticipantSessionActive(ctx context.Context, sessionID uuid.UUID) (bool, error) {
+	var active bool
+	err := s.pool.QueryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM user_sessions
+			WHERE id = $1 AND revoked_at IS NULL AND expires_at > NOW()
+		)
+	`, sessionID).Scan(&active)
+	return active, err
+}
+
+func (s *AuthService) GetParticipantByID(ctx context.Context, userID uuid.UUID) (*models.User, error) {
+	var u models.User
+	var fn, ph *string
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, email, full_name, phone, email_verified, created_at, updated_at
+		FROM users WHERE id = $1
+	`, userID).Scan(&u.ID, &u.Email, &fn, &ph, &u.EmailVerified, &u.CreatedAt, &u.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	if fn != nil {
+		u.FullName = *fn
+	}
+	if ph != nil {
+		u.Phone = *ph
+	}
+	return &u, nil
+}
+
+func (s *AuthService) ListParticipantSessions(ctx context.Context, userID uuid.UUID, currentSessionID uuid.UUID) ([]models.SessionInfo, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, COALESCE(user_agent, ''), COALESCE(ip_address, ''), created_at, last_activity, expires_at, revoked_at
+		FROM user_sessions
+		WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > NOW()
+		ORDER BY last_activity DESC
+	`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var sessions []models.SessionInfo
+	for rows.Next() {
+		var si models.SessionInfo
+		if err := rows.Scan(&si.ID, &si.UserAgent, &si.IPAddress, &si.CreatedAt, &si.LastActivity, &si.ExpiresAt, &si.RevokedAt); err != nil {
+			return nil, err
+		}
+		si.IsCurrent = si.ID == currentSessionID
+		sessions = append(sessions, si)
+	}
+	return sessions, nil
+}
+
+func (s *AuthService) RevokeParticipantSession(ctx context.Context, userID, sessionID uuid.UUID) error {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE user_sessions
+		SET revoked_at = NOW(), revoked_reason = 'user_logout'
+		WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL
+	`, sessionID, userID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrSessionNotFound
+	}
+	return nil
+}
+
+func (s *AuthService) RevokeAllParticipantSessions(ctx context.Context, userID uuid.UUID) error {
+	_, err := s.pool.Exec(ctx, `
+		UPDATE user_sessions
+		SET revoked_at = NOW(), revoked_reason = 'user_logout_all'
+		WHERE user_id = $1 AND revoked_at IS NULL
+	`, userID)
+	return err
+}
+
+// --- Admin Authentication (Separate from Participant Login) ---
+
+func (s *AuthService) AdminLogin(ctx context.Context, rawEmail, password, ip, ua string) (*models.AdminUser, *AuthTokens, error) {
+	email, err := NormalizeEmail(rawEmail)
+	if err != nil {
+		return nil, nil, ErrInvalidCredentials
+	}
+
+	var admin models.AdminUser
+	err = s.pool.QueryRow(ctx, `
+		SELECT id, email, full_name, password_hash, role, is_active, mfa_enabled, last_login_at, created_at, updated_at
+		FROM admin_users
+		WHERE LOWER(email) = $1
+	`, email).Scan(
+		&admin.ID, &admin.Email, &admin.FullName, &admin.PasswordHash,
+		&admin.Role, &admin.IsActive, &admin.MFAEnabled, &admin.LastLoginAt, &admin.CreatedAt, &admin.UpdatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil, ErrInvalidCredentials
+		}
+		return nil, nil, err
+	}
+	if !admin.IsActive {
+		return nil, nil, ErrAdminDisabled
+	}
+
+	ok, err := auth.VerifyPassword(password, admin.PasswordHash)
+	if err != nil || !ok {
+		s.audit.Log(ctx, "admin", &admin.ID, admin.Email, "admin_login_failed", "admin_user", admin.ID.String(), map[string]string{"reason": "bad_password"}, ip, ua)
+		return nil, nil, ErrInvalidCredentials
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	_, err = tx.Exec(ctx, "UPDATE admin_users SET last_login_at = NOW(), updated_at = NOW() WHERE id = $1", admin.ID)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	tokens, err := s.createAdminSessionTx(ctx, tx, admin.ID, admin.Email, string(admin.Role), uuid.New(), ip, ua)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, nil, err
+	}
+
+	s.audit.Log(ctx, "admin", &admin.ID, admin.Email, "admin_login_success", "admin_session", tokens.SessionID.String(), map[string]string{"role": string(admin.Role)}, ip, ua)
+	return &admin, tokens, nil
+}
+
+func (s *AuthService) createAdminSessionTx(ctx context.Context, tx pgx.Tx, adminID uuid.UUID, email, role string, familyID uuid.UUID, ip, ua string) (*AuthTokens, error) {
+	refreshRaw, err := auth.GenerateSecureToken(32)
+	if err != nil {
+		return nil, err
+	}
+	refreshHash := auth.HashToken(refreshRaw)
+	sessionID := uuid.New()
+	expiresAt := time.Now().UTC().Add(s.cfg.RefreshTokenTTL)
+
+	_, err = tx.Exec(ctx, `
+		INSERT INTO admin_sessions (id, admin_user_id, refresh_token_hash, session_family_id, user_agent, ip_address, expires_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+	`, sessionID, adminID, refreshHash, familyID, ua, ip, expiresAt)
+	if err != nil {
+		return nil, err
+	}
+
+	accessToken, err := auth.IssueAccessToken(s.cfg.JWTAccessSecret, s.cfg.JWTAccessTTL, adminID, email, auth.ActorAdmin, role, sessionID)
+	if err != nil {
+		return nil, err
+	}
+
+	return &AuthTokens{
+		AccessToken:  accessToken,
+		RefreshToken: refreshRaw,
+		SessionID:    sessionID,
+	}, nil
+}
+
+func (s *AuthService) RefreshAdminSession(ctx context.Context, refreshRaw, ip, ua string) (*models.AdminUser, *AuthTokens, error) {
+	if refreshRaw == "" {
+		return nil, nil, ErrRefreshInvalid
+	}
+	tokenHash := auth.HashToken(refreshRaw)
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var sessID, familyID uuid.UUID
+	var expiresAt time.Time
+	var revokedAt *time.Time
+	var admin models.AdminUser
+
+	err = tx.QueryRow(ctx, `
+		SELECT s.id, s.session_family_id, s.expires_at, s.revoked_at,
+		       a.id, a.email, a.full_name, a.role, a.is_active, a.mfa_enabled, a.last_login_at, a.created_at, a.updated_at
+		FROM admin_sessions s
+		JOIN admin_users a ON a.id = s.admin_user_id
+		WHERE s.refresh_token_hash = $1
+		FOR UPDATE OF s
+	`, tokenHash).Scan(
+		&sessID, &familyID, &expiresAt, &revokedAt,
+		&admin.ID, &admin.Email, &admin.FullName, &admin.Role, &admin.IsActive, &admin.MFAEnabled, &admin.LastLoginAt, &admin.CreatedAt, &admin.UpdatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil, ErrRefreshInvalid
+		}
+		return nil, nil, err
+	}
+
+	if revokedAt != nil {
+		_, _ = tx.Exec(ctx, `
+			UPDATE admin_sessions
+			SET revoked_at = COALESCE(revoked_at, NOW()),
+			    revoked_reason = COALESCE(revoked_reason, 'refresh_token_reuse_detected')
+			WHERE session_family_id = $1
+		`, familyID)
+		_ = tx.Commit(ctx)
+		s.audit.Log(ctx, "admin", &admin.ID, admin.Email, "admin_refresh_token_reuse_detected", "admin_session_family", familyID.String(), nil, ip, ua)
+		return nil, nil, ErrRefreshReuse
+	}
+
+	if !admin.IsActive {
+		return nil, nil, ErrAdminDisabled
+	}
+
+	if time.Now().UTC().After(expiresAt) {
+		_, _ = tx.Exec(ctx, `UPDATE admin_sessions SET revoked_at = NOW(), revoked_reason = 'expired' WHERE id = $1`, sessID)
+		_ = tx.Commit(ctx)
+		return nil, nil, ErrRefreshInvalid
+	}
+
+	_, err = tx.Exec(ctx, `UPDATE admin_sessions SET revoked_at = NOW(), revoked_reason = 'rotated', last_activity = NOW() WHERE id = $1`, sessID)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	tokens, err := s.createAdminSessionTx(ctx, tx, admin.ID, admin.Email, string(admin.Role), familyID, ip, ua)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, nil, err
+	}
+	return &admin, tokens, nil
+}
+
+func (s *AuthService) IsAdminSessionActive(ctx context.Context, sessionID uuid.UUID) (bool, error) {
+	var active bool
+	err := s.pool.QueryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM admin_sessions s
+			JOIN admin_users a ON a.id = s.admin_user_id
+			WHERE s.id = $1 AND s.revoked_at IS NULL AND s.expires_at > NOW() AND a.is_active = TRUE
+		)
+	`, sessionID).Scan(&active)
+	return active, err
+}
+
+func (s *AuthService) GetAdminByID(ctx context.Context, adminID uuid.UUID) (*models.AdminUser, error) {
+	var a models.AdminUser
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, email, full_name, role, is_active, mfa_enabled, last_login_at, created_at, updated_at
+		FROM admin_users WHERE id = $1
+	`, adminID).Scan(&a.ID, &a.Email, &a.FullName, &a.Role, &a.IsActive, &a.MFAEnabled, &a.LastLoginAt, &a.CreatedAt, &a.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &a, nil
+}
+
+func (s *AuthService) RevokeAdminSession(ctx context.Context, adminID, sessionID uuid.UUID) error {
+	_, err := s.pool.Exec(ctx, `
+		UPDATE admin_sessions
+		SET revoked_at = NOW(), revoked_reason = 'admin_logout'
+		WHERE id = $1 AND admin_user_id = $2 AND revoked_at IS NULL
+	`, sessionID, adminID)
+	return err
+}

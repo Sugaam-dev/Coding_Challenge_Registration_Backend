@@ -1,0 +1,750 @@
+package services
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math/big"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/pmrg/code-for-society/backend/internal/auth"
+	"github.com/pmrg/code-for-society/backend/internal/config"
+	"github.com/pmrg/code-for-society/backend/internal/models"
+	"github.com/pmrg/code-for-society/backend/internal/notifications"
+)
+
+var (
+	ErrValidation            = errors.New("validation failed")
+	ErrRegistrationClosed    = errors.New("registration is currently closed")
+	ErrCapacityReached       = errors.New("registration capacity has been reached")
+	ErrDuplicateRegistration = errors.New("an active or confirmed registration already exists for this email")
+	ErrRegistrationNotFound  = errors.New("registration not found")
+	ErrRegistrationLocked    = errors.New("confirmed registrations cannot be modified without admin review")
+	ErrDraftNotFound         = errors.New("registration draft not found or expired")
+	ErrPendingPaymentExists  = errors.New("a pending payment exists; please reconcile status before retrying")
+)
+
+var phoneRegex = regexp.MustCompile(`^\+?[0-9\s\-]{8,16}$`)
+
+type ParticipantInput struct {
+	FullName            string   `json:"full_name"`
+	Email               string   `json:"email"`
+	Phone               string   `json:"phone"`
+	ParticipantCategory string   `json:"participant_category"`
+	CollegeName         string   `json:"college_name,omitempty"`
+	Degree              string   `json:"degree,omitempty"`
+	Branch              string   `json:"branch,omitempty"`
+	CurrentYearOfStudy  string   `json:"current_year_of_study,omitempty"`
+	GraduationYear      *int     `json:"graduation_year,omitempty"`
+	CollegeCity         string   `json:"college_city,omitempty"`
+	CollegeState        string   `json:"college_state,omitempty"`
+	Organisation        string   `json:"organisation,omitempty"`
+	Designation         string   `json:"designation,omitempty"`
+	ExperienceYears     *float64 `json:"experience_years,omitempty"`
+	IndustryDomain      string   `json:"industry_domain,omitempty"`
+	CurrentOccupation   string   `json:"current_occupation,omitempty"`
+	PrimarySkills       []string `json:"primary_skills,omitempty"`
+	TechnicalBackground string   `json:"technical_background,omitempty"`
+	PortfolioURL        string   `json:"portfolio_url,omitempty"`
+	GitHubURL           string   `json:"github_url,omitempty"`
+	LinkedInURL         string   `json:"linkedin_url,omitempty"`
+	City                string   `json:"city"`
+	State               string   `json:"state"`
+	Country             string   `json:"country"`
+	IsTeamLeader        bool     `json:"is_team_leader"`
+}
+
+type TeamInfoInput struct {
+	TeamName           string   `json:"team_name"`
+	PrimaryLanguages   []string `json:"primary_languages"`
+	TechnicalSkills    []string `json:"technical_skills"`
+	TechStack          []string `json:"tech_stack"`
+	GitHubURL          string   `json:"github_url,omitempty"`
+	LinkedInURL        string   `json:"linkedin_url,omitempty"`
+	TechnicalInterests string   `json:"technical_interests,omitempty"`
+}
+
+type SubmitRegistrationInput struct {
+	RegistrationType string             `json:"registration_type"` // solo, team_2, team_4
+	ChallengeSlug    string             `json:"challenge_slug"`
+	TeamInfo         TeamInfoInput      `json:"team_info"`
+	Participants     []ParticipantInput `json:"participants"`
+	ConsentAccurate  bool               `json:"consent_accurate"`
+	ConsentRules     bool               `json:"consent_rules"`
+	ConsentTerms     bool               `json:"consent_terms"`
+	ConsentPrivacy   bool               `json:"consent_privacy"`
+	DraftID          *uuid.UUID         `json:"draft_id,omitempty"`
+}
+
+type SaveDraftInput struct {
+	CurrentStep      int             `json:"current_step"`
+	RegistrationType *string         `json:"registration_type"`
+	ChallengeSlug    *string         `json:"challenge_slug"`
+	Payload          json.RawMessage `json:"payload"`
+}
+
+type ValidationError struct {
+	Fields map[string]string
+}
+
+func (v *ValidationError) Error() string {
+	return "registration validation failed"
+}
+
+type RegistrationService struct {
+	pool     *pgxpool.Pool
+	cfg      *config.Config
+	eventSvc *EventService
+	notif    *notifications.Service
+	audit    *AuditService
+	logger   *slog.Logger
+}
+
+func NewRegistrationService(pool *pgxpool.Pool, cfg *config.Config, eventSvc *EventService, notif *notifications.Service, audit *AuditService, logger *slog.Logger) *RegistrationService {
+	return &RegistrationService{
+		pool:     pool,
+		cfg:      cfg,
+		eventSvc: eventSvc,
+		notif:    notif,
+		audit:    audit,
+		logger:   logger,
+	}
+}
+
+func expectedTeamSize(regType string) (int, bool) {
+	switch regType {
+	case "solo":
+		return 1, true
+	case "team_2":
+		return 2, true
+	case "team_4":
+		return 4, true
+	default:
+		return 0, false
+	}
+}
+
+func (s *RegistrationService) ValidateRegistrationInput(in *SubmitRegistrationInput, leaderEmail string) map[string]string {
+	errs := make(map[string]string)
+
+	expectedSize, ok := expectedTeamSize(in.RegistrationType)
+	if !ok {
+		errs["registration_type"] = "Registration type must be solo, team_2, or team_4."
+		return errs
+	}
+	if strings.TrimSpace(in.ChallengeSlug) == "" {
+		errs["challenge_slug"] = "Please select one challenge."
+	}
+
+	if in.RegistrationType != "solo" && strings.TrimSpace(in.TeamInfo.TeamName) == "" {
+		errs["team_info.team_name"] = "Team name is required for team registrations."
+	}
+
+	if len(in.Participants) != expectedSize {
+		errs["participants"] = fmt.Sprintf("Expected exactly %d participant(s) for %s registration, got %d.", expectedSize, in.RegistrationType, len(in.Participants))
+		return errs
+	}
+
+	seenEmails := make(map[string]struct{}, len(in.Participants))
+	leaderCount := 0
+	leaderMatched := false
+
+	for i, p := range in.Participants {
+		prefix := fmt.Sprintf("participants[%d]", i)
+		if strings.TrimSpace(p.FullName) == "" {
+			errs[prefix+".full_name"] = "Full name is required."
+		}
+		normEmail, err := NormalizeEmail(p.Email)
+		if err != nil {
+			errs[prefix+".email"] = "Valid email address is required."
+		} else {
+			if _, dup := seenEmails[normEmail]; dup {
+				errs[prefix+".email"] = "Duplicate email addresses are not allowed within a team."
+			}
+			seenEmails[normEmail] = struct{}{}
+			if p.IsTeamLeader {
+				leaderCount++
+				if strings.EqualFold(normEmail, leaderEmail) {
+					leaderMatched = true
+				}
+			}
+		}
+
+		if !phoneRegex.MatchString(strings.TrimSpace(p.Phone)) {
+			errs[prefix+".phone"] = "Valid mobile number is required."
+		}
+		if strings.TrimSpace(p.City) == "" {
+			errs[prefix+".city"] = "City is required."
+		}
+		if strings.TrimSpace(p.State) == "" {
+			errs[prefix+".state"] = "State is required."
+		}
+		if strings.TrimSpace(p.Country) == "" {
+			in.Participants[i].Country = "India"
+		}
+
+		switch p.ParticipantCategory {
+		case "college_student":
+			if strings.TrimSpace(p.CollegeName) == "" {
+				errs[prefix+".college_name"] = "College/University name is required."
+			}
+			if strings.TrimSpace(p.Degree) == "" {
+				errs[prefix+".degree"] = "Degree/Course is required."
+			}
+			if strings.TrimSpace(p.Branch) == "" {
+				errs[prefix+".branch"] = "Branch/Department is required."
+			}
+			if strings.TrimSpace(p.CurrentYearOfStudy) == "" {
+				errs[prefix+".current_year_of_study"] = "Current year of study is required."
+			}
+			if p.GraduationYear == nil || *p.GraduationYear < 2020 || *p.GraduationYear > 2035 {
+				errs[prefix+".graduation_year"] = "Valid expected graduation year is required."
+			}
+		case "recent_graduate":
+			if strings.TrimSpace(p.CollegeName) == "" {
+				errs[prefix+".college_name"] = "College/University is required."
+			}
+			if strings.TrimSpace(p.Degree) == "" {
+				errs[prefix+".degree"] = "Degree is required."
+			}
+			if p.GraduationYear == nil || *p.GraduationYear < 2015 || *p.GraduationYear > 2030 {
+				errs[prefix+".graduation_year"] = "Valid graduation year is required."
+			}
+			if strings.TrimSpace(p.CurrentOccupation) == "" {
+				errs[prefix+".current_occupation"] = "Current occupation is required."
+			}
+		case "working_professional":
+			if strings.TrimSpace(p.Organisation) == "" {
+				errs[prefix+".organisation"] = "Current organisation is required."
+			}
+			if strings.TrimSpace(p.Designation) == "" {
+				errs[prefix+".designation"] = "Job designation is required."
+			}
+			if p.ExperienceYears == nil || *p.ExperienceYears < 0 {
+				errs[prefix+".experience_years"] = "Years of experience is required."
+			}
+			if strings.TrimSpace(p.IndustryDomain) == "" {
+				errs[prefix+".industry_domain"] = "Industry/Domain is required."
+			}
+		case "freelancer":
+			if strings.TrimSpace(p.CurrentOccupation) == "" {
+				errs[prefix+".current_occupation"] = "Current occupation is required."
+			}
+			if len(p.PrimarySkills) == 0 {
+				errs[prefix+".primary_skills"] = "At least one primary technical skill is required."
+			}
+		case "other":
+			if strings.TrimSpace(p.CurrentOccupation) == "" {
+				errs[prefix+".current_occupation"] = "Current occupation is required."
+			}
+			if strings.TrimSpace(p.TechnicalBackground) == "" {
+				errs[prefix+".technical_background"] = "Technical background is required."
+			}
+		default:
+			errs[prefix+".participant_category"] = "Invalid participant category."
+		}
+	}
+
+	if leaderCount != 1 {
+		errs["team_leader"] = "Exactly one participant must be designated as Team Leader."
+	} else if !leaderMatched {
+		errs["team_leader"] = "Team Leader email must match the authenticated participant email."
+	}
+
+	if !in.ConsentAccurate || !in.ConsentRules || !in.ConsentTerms || !in.ConsentPrivacy {
+		errs["consent"] = "All mandatory declarations and policy agreements must be accepted."
+	}
+
+	return errs
+}
+
+func generateRegistrationCode() (string, error) {
+	const charset = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+	b := make([]byte, 6)
+	for i := range b {
+		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(charset))))
+		if err != nil {
+			return "", err
+		}
+		b[i] = charset[n.Int64()]
+	}
+	return fmt.Sprintf("PMRG-CFS-%s", string(b)), nil
+}
+
+// SaveDraft stores or updates an authenticated user's registration draft safely.
+func (s *RegistrationService) SaveDraft(ctx context.Context, userID uuid.UUID, email string, in SaveDraftInput) (*models.RegistrationDraft, error) {
+	ev, err := s.eventSvc.GetPrimaryEvent(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	var challengeID *uuid.UUID
+	if in.ChallengeSlug != nil && strings.TrimSpace(*in.ChallengeSlug) != "" {
+		ch, err := s.eventSvc.GetChallengeBySlug(ctx, strings.TrimSpace(*in.ChallengeSlug))
+		if err == nil {
+			challengeID = &ch.ID
+		}
+	}
+
+	if len(in.Payload) == 0 {
+		in.Payload = []byte("{}")
+	}
+	if in.CurrentStep < 1 || in.CurrentStep > 8 {
+		in.CurrentStep = 1
+	}
+
+	expiresAt := time.Now().UTC().Add(time.Duration(s.cfg.DraftExpiryHours) * time.Hour)
+	token, err := auth.GenerateSecureToken(24)
+	if err != nil {
+		return nil, err
+	}
+
+	normEmail := strings.ToLower(strings.TrimSpace(email))
+	var draft models.RegistrationDraft
+	err = s.pool.QueryRow(ctx, `
+		INSERT INTO registration_drafts (
+			draft_token, user_id, email, event_id, current_step, registration_type, challenge_id, payload_json, status, expires_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'ACTIVE', $9)
+		ON CONFLICT (event_id, LOWER(email)) WHERE status = 'ACTIVE'
+		DO UPDATE SET
+			user_id = EXCLUDED.user_id,
+			current_step = EXCLUDED.current_step,
+			registration_type = COALESCE(EXCLUDED.registration_type, registration_drafts.registration_type),
+			challenge_id = COALESCE(EXCLUDED.challenge_id, registration_drafts.challenge_id),
+			payload_json = EXCLUDED.payload_json,
+			expires_at = EXCLUDED.expires_at,
+			updated_at = NOW()
+		RETURNING id, draft_token, user_id, email, event_id, current_step, registration_type, challenge_id, payload_json, linked_registration_id, status, expires_at, created_at, updated_at
+	`, token, userID, normEmail, ev.ID, in.CurrentStep, in.RegistrationType, challengeID, in.Payload, expiresAt).Scan(
+		&draft.ID, &draft.DraftToken, &draft.UserID, &draft.Email, &draft.EventID,
+		&draft.CurrentStep, &draft.RegistrationType, &draft.ChallengeID, &draft.Payload,
+		&draft.LinkedRegistrationID, &draft.Status, &draft.ExpiresAt, &draft.CreatedAt, &draft.UpdatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &draft, nil
+}
+
+func (s *RegistrationService) GetActiveDraft(ctx context.Context, email string) (*models.RegistrationDraft, error) {
+	ev, err := s.eventSvc.GetPrimaryEvent(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	// Expire stale drafts lazily as well.
+	_, _ = s.pool.Exec(ctx, `UPDATE registration_drafts SET status = 'EXPIRED', updated_at = NOW() WHERE status = 'ACTIVE' AND expires_at <= NOW()`)
+
+	var draft models.RegistrationDraft
+	err = s.pool.QueryRow(ctx, `
+		SELECT id, draft_token, user_id, email, event_id, current_step, registration_type, challenge_id, payload_json, linked_registration_id, status, expires_at, created_at, updated_at
+		FROM registration_drafts
+		WHERE event_id = $1 AND LOWER(email) = LOWER($2) AND status = 'ACTIVE' AND expires_at > NOW()
+		LIMIT 1
+	`, ev.ID, email).Scan(
+		&draft.ID, &draft.DraftToken, &draft.UserID, &draft.Email, &draft.EventID,
+		&draft.CurrentStep, &draft.RegistrationType, &draft.ChallengeID, &draft.Payload,
+		&draft.LinkedRegistrationID, &draft.Status, &draft.ExpiresAt, &draft.CreatedAt, &draft.UpdatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrDraftNotFound
+		}
+		return nil, err
+	}
+	return &draft, nil
+}
+
+// CreateOrUpdatePendingRegistration validates all data, computes payable fee on backend, and creates/updates a PENDING_PAYMENT registration.
+func (s *RegistrationService) CreateOrUpdatePendingRegistration(ctx context.Context, leaderUserID uuid.UUID, leaderEmail string, in SubmitRegistrationInput, ip, ua string) (*models.Registration, error) {
+	normLeaderEmail, err := NormalizeEmail(leaderEmail)
+	if err != nil {
+		return nil, err
+	}
+	if fieldErrs := s.ValidateRegistrationInput(&in, normLeaderEmail); len(fieldErrs) > 0 {
+		return nil, &ValidationError{Fields: fieldErrs}
+	}
+
+	ev, err := s.eventSvc.GetPrimaryEvent(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !ev.IsRegistrationOpen {
+		return nil, ErrRegistrationClosed
+	}
+	if ev.RegistrationDeadline != nil && time.Now().UTC().After(*ev.RegistrationDeadline) {
+		return nil, ErrRegistrationClosed
+	}
+
+	ch, err := s.eventSvc.GetChallengeBySlug(ctx, strings.TrimSpace(in.ChallengeSlug))
+	if err != nil {
+		return nil, err
+	}
+
+	// Backend determines payable fee; never trust any amount from frontend.
+	teamSize, _ := expectedTeamSize(in.RegistrationType)
+	var totalAmount int
+	switch in.RegistrationType {
+	case "solo":
+		totalAmount = ev.SoloFeeINR
+	case "team_2":
+		totalAmount = ev.Team2FeeINR
+	case "team_4":
+		totalAmount = ev.Team4FeeINR
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Capacity check on confirmed registrations
+	if ev.RegistrationCapacity != nil {
+		var confirmedCount int
+		if err := tx.QueryRow(ctx, `
+			SELECT COUNT(*) FROM registrations WHERE event_id = $1 AND registration_status = 'CONFIRMED'
+		`, ev.ID).Scan(&confirmedCount); err != nil {
+			return nil, err
+		}
+		if confirmedCount >= *ev.RegistrationCapacity {
+			return nil, ErrCapacityReached
+		}
+	}
+
+	// Check if leader already has a registration for this event
+	var existingID uuid.UUID
+	var existingStatus string
+	var existingTeamID *uuid.UUID
+	err = tx.QueryRow(ctx, `
+		SELECT id, registration_status, team_id
+		FROM registrations
+		WHERE event_id = $1 AND LOWER(team_leader_email) = $2
+		  AND registration_status IN ('DRAFT', 'PENDING_PAYMENT', 'PAYMENT_PROCESSING', 'CONFIRMED')
+		ORDER BY created_at DESC
+		LIMIT 1
+		FOR UPDATE
+	`, ev.ID, normLeaderEmail).Scan(&existingID, &existingStatus, &existingTeamID)
+
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return nil, err
+	}
+
+	if err == nil {
+		if existingStatus == "CONFIRMED" {
+			return nil, ErrDuplicateRegistration
+		}
+		if existingStatus == "PAYMENT_PROCESSING" {
+			return nil, ErrPendingPaymentExists
+		}
+		// Check if any PENDING payment exists for this registration before modifying
+		var hasPending bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS(SELECT 1 FROM payments WHERE registration_id = $1 AND payment_status = 'PENDING')
+		`, existingID).Scan(&hasPending); err != nil {
+			return nil, err
+		}
+		if hasPending {
+			return nil, ErrPendingPaymentExists
+		}
+	}
+
+	langsJSON, _ := json.Marshal(in.TeamInfo.PrimaryLanguages)
+	skillsJSON, _ := json.Marshal(in.TeamInfo.TechnicalSkills)
+	stackJSON, _ := json.Marshal(in.TeamInfo.TechStack)
+	teamName := strings.TrimSpace(in.TeamInfo.TeamName)
+	if teamName == "" && in.RegistrationType == "solo" {
+		teamName = strings.TrimSpace(in.Participants[0].FullName)
+	}
+
+	var teamID uuid.UUID
+	if existingTeamID != nil {
+		teamID = *existingTeamID
+		_, err = tx.Exec(ctx, `
+			UPDATE teams SET
+				name = $2, primary_languages = $3, technical_skills = $4, tech_stack = $5,
+				github_url = $6, linkedin_url = $7, technical_interests = $8, updated_at = NOW()
+			WHERE id = $1
+		`, teamID, teamName, langsJSON, skillsJSON, stackJSON,
+			strings.TrimSpace(in.TeamInfo.GitHubURL), strings.TrimSpace(in.TeamInfo.LinkedInURL), strings.TrimSpace(in.TeamInfo.TechnicalInterests))
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		err = tx.QueryRow(ctx, `
+			INSERT INTO teams (event_id, name, primary_languages, technical_skills, tech_stack, github_url, linkedin_url, technical_interests)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+			RETURNING id
+		`, ev.ID, teamName, langsJSON, skillsJSON, stackJSON,
+			strings.TrimSpace(in.TeamInfo.GitHubURL), strings.TrimSpace(in.TeamInfo.LinkedInURL), strings.TrimSpace(in.TeamInfo.TechnicalInterests)).Scan(&teamID)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	now := time.Now().UTC()
+	var regID uuid.UUID
+	var regCode string
+
+	if existingID != uuid.Nil {
+		regID = existingID
+		err = tx.QueryRow(ctx, `
+			UPDATE registrations SET
+				challenge_id = $2, registration_type = $3, team_size = $4, team_id = $5, team_name = $6,
+				total_amount = $7, registration_status = 'PENDING_PAYMENT',
+				consent_accurate = $8, consent_rules = $9, consent_terms = $10, consent_privacy = $11,
+				consent_version = $12, consent_accepted_at = $13, updated_at = NOW()
+			WHERE id = $1
+			RETURNING registration_code
+		`, regID, ch.ID, in.RegistrationType, teamSize, teamID, teamName, totalAmount,
+			in.ConsentAccurate, in.ConsentRules, in.ConsentTerms, in.ConsentPrivacy,
+			ev.TermsVersion, now).Scan(&regCode)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(ctx, "DELETE FROM participants WHERE registration_id = $1", regID); err != nil {
+			return nil, err
+		}
+	} else {
+		regCode, err = generateRegistrationCode()
+		if err != nil {
+			return nil, err
+		}
+		err = tx.QueryRow(ctx, `
+			INSERT INTO registrations (
+				registration_code, event_id, challenge_id, registration_type, team_size,
+				team_id, team_name, team_leader_user_id, team_leader_email,
+				total_amount, currency, registration_status, payment_status,
+				consent_accurate, consent_rules, consent_terms, consent_privacy,
+				consent_version, consent_accepted_at
+			) VALUES (
+				$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'INR', 'PENDING_PAYMENT', 'CREATED',
+				$11, $12, $13, $14, $15, $16
+			)
+			RETURNING id
+		`, regCode, ev.ID, ch.ID, in.RegistrationType, teamSize,
+			teamID, teamName, leaderUserID, normLeaderEmail, totalAmount,
+			in.ConsentAccurate, in.ConsentRules, in.ConsentTerms, in.ConsentPrivacy,
+			ev.TermsVersion, now).Scan(&regID)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	for _, p := range in.Participants {
+		normEmail, _ := NormalizeEmail(p.Email)
+		skills, _ := json.Marshal(p.PrimarySkills)
+		if len(skills) == 0 {
+			skills = []byte("[]")
+		}
+		var uid *uuid.UUID
+		if p.IsTeamLeader {
+			uid = &leaderUserID
+		}
+		_, err = tx.Exec(ctx, `
+			INSERT INTO participants (
+				registration_id, user_id, full_name, email, phone, participant_category,
+				college_name, degree, branch, current_year_of_study, graduation_year, college_city, college_state,
+				organisation, designation, experience_years, industry_domain, current_occupation,
+				primary_skills, technical_background, portfolio_url, github_url, linkedin_url,
+				city, state, country, is_team_leader
+			) VALUES (
+				$1, $2, $3, $4, $5, $6,
+				$7, $8, $9, $10, $11, $12, $13,
+				$14, $15, $16, $17, $18,
+				$19, $20, $21, $22, $23,
+				$24, $25, $26, $27
+			)
+		`, regID, uid, strings.TrimSpace(p.FullName), normEmail, strings.TrimSpace(p.Phone), p.ParticipantCategory,
+			strings.TrimSpace(p.CollegeName), strings.TrimSpace(p.Degree), strings.TrimSpace(p.Branch),
+			strings.TrimSpace(p.CurrentYearOfStudy), p.GraduationYear, strings.TrimSpace(p.CollegeCity), strings.TrimSpace(p.CollegeState),
+			strings.TrimSpace(p.Organisation), strings.TrimSpace(p.Designation), p.ExperienceYears,
+			strings.TrimSpace(p.IndustryDomain), strings.TrimSpace(p.CurrentOccupation),
+			skills, strings.TrimSpace(p.TechnicalBackground),
+			strings.TrimSpace(p.PortfolioURL), strings.TrimSpace(p.GitHubURL), strings.TrimSpace(p.LinkedInURL),
+			strings.TrimSpace(p.City), strings.TrimSpace(p.State), strings.TrimSpace(p.Country), p.IsTeamLeader)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	_, err = tx.Exec(ctx, `
+		INSERT INTO registration_status_history (registration_id, from_status, to_status, changed_by_type, changed_by_id, reason)
+		VALUES ($1, NULLIF($2, ''), 'PENDING_PAYMENT', 'user', $3, 'Registration submitted for payment')
+	`, regID, existingStatus, leaderUserID)
+	if err != nil {
+		return nil, err
+	}
+
+	// Link active draft if present
+	_, _ = tx.Exec(ctx, `
+		UPDATE registration_drafts
+		SET linked_registration_id = $1, updated_at = NOW()
+		WHERE event_id = $2 AND LOWER(email) = $3 AND status = 'ACTIVE'
+	`, regID, ev.ID, normLeaderEmail)
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+
+	s.audit.Log(ctx, "user", &leaderUserID, normLeaderEmail, "registration_pending_payment", "registration", regID.String(), map[string]interface{}{
+		"registration_code": regCode,
+		"type":              in.RegistrationType,
+		"amount":            totalAmount,
+	}, ip, ua)
+
+	return s.GetRegistrationByID(ctx, regID)
+}
+
+func (s *RegistrationService) GetRegistrationByID(ctx context.Context, regID uuid.UUID) (*models.Registration, error) {
+	var r models.Registration
+	err := s.pool.QueryRow(ctx, `
+		SELECT r.id, r.registration_code, r.event_id, r.challenge_id, c.slug, c.title, c.sector,
+		       r.registration_type, r.team_size, r.team_id, COALESCE(r.team_name, ''),
+		       r.team_leader_user_id, r.team_leader_email, r.total_amount, r.currency,
+		       r.registration_status, r.payment_status,
+		       r.consent_accurate, r.consent_rules, r.consent_terms, r.consent_privacy,
+		       COALESCE(r.consent_version, ''), r.consent_accepted_at, r.confirmed_at, r.created_at, r.updated_at
+		FROM registrations r
+		JOIN challenges c ON c.id = r.challenge_id
+		WHERE r.id = $1
+	`, regID).Scan(
+		&r.ID, &r.RegistrationCode, &r.EventID, &r.ChallengeID, &r.ChallengeSlug, &r.ChallengeTitle, &r.ChallengeSector,
+		&r.RegistrationType, &r.TeamSize, &r.TeamID, &r.TeamName,
+		&r.TeamLeaderUserID, &r.TeamLeaderEmail, &r.TotalAmount, &r.Currency,
+		&r.RegistrationStatus, &r.PaymentStatus,
+		&r.ConsentAccurate, &r.ConsentRules, &r.ConsentTerms, &r.ConsentPrivacy,
+		&r.ConsentVersion, &r.ConsentAcceptedAt, &r.ConfirmedAt, &r.CreatedAt, &r.UpdatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrRegistrationNotFound
+		}
+		return nil, err
+	}
+
+	// Load Team
+	if r.TeamID != nil {
+		var t models.Team
+		err := s.pool.QueryRow(ctx, `
+			SELECT id, event_id, name, primary_languages, technical_skills, tech_stack,
+			       COALESCE(github_url, ''), COALESCE(linkedin_url, ''), COALESCE(technical_interests, ''), created_at
+			FROM teams WHERE id = $1
+		`, *r.TeamID).Scan(&t.ID, &t.EventID, &t.Name, &t.PrimaryLanguages, &t.TechnicalSkills, &t.TechStack,
+			&t.GitHubURL, &t.LinkedInURL, &t.TechnicalInterests, &t.CreatedAt)
+		if err == nil {
+			r.Team = &t
+		}
+	}
+
+	// Load Participants
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, registration_id, user_id, full_name, email, phone, participant_category,
+		       COALESCE(college_name, ''), COALESCE(degree, ''), COALESCE(branch, ''), COALESCE(current_year_of_study, ''), graduation_year,
+		       COALESCE(college_city, ''), COALESCE(college_state, ''),
+		       COALESCE(organisation, ''), COALESCE(designation, ''), experience_years, COALESCE(industry_domain, ''),
+		       COALESCE(current_occupation, ''), primary_skills, COALESCE(technical_background, ''),
+		       COALESCE(portfolio_url, ''), COALESCE(github_url, ''), COALESCE(linkedin_url, ''),
+		       city, state, country, is_team_leader, created_at
+		FROM participants
+		WHERE registration_id = $1
+		ORDER BY is_team_leader DESC, created_at ASC
+	`, regID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var p models.Participant
+		var skillsRaw []byte
+		if err := rows.Scan(
+			&p.ID, &p.RegistrationID, &p.UserID, &p.FullName, &p.Email, &p.Phone, &p.ParticipantCategory,
+			&p.CollegeName, &p.Degree, &p.Branch, &p.CurrentYearOfStudy, &p.GraduationYear,
+			&p.CollegeCity, &p.CollegeState,
+			&p.Organisation, &p.Designation, &p.ExperienceYears, &p.IndustryDomain,
+			&p.CurrentOccupation, &skillsRaw, &p.TechnicalBackground,
+			&p.PortfolioURL, &p.GitHubURL, &p.LinkedInURL,
+			&p.City, &p.State, &p.Country, &p.IsTeamLeader, &p.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal(skillsRaw, &p.PrimarySkills)
+		r.Participants = append(r.Participants, p)
+	}
+
+	// Load Payments
+	pRows, err := s.pool.Query(ctx, `
+		SELECT id, registration_id, order_id, COALESCE(transaction_id, ''), amount, currency,
+		       provider, payment_status, COALESCE(provider_reference, ''), COALESCE(provider_session_id, ''),
+		       COALESCE(failure_reason, ''), verified_at, created_at, updated_at
+		FROM payments
+		WHERE registration_id = $1
+		ORDER BY created_at DESC
+	`, regID)
+	if err == nil {
+		defer pRows.Close()
+		for pRows.Next() {
+			var pay models.Payment
+			if err := pRows.Scan(
+				&pay.ID, &pay.RegistrationID, &pay.OrderID, &pay.TransactionID, &pay.Amount, &pay.Currency,
+				&pay.Provider, &pay.PaymentStatus, &pay.ProviderReference, &pay.ProviderSessionID,
+				&pay.FailureReason, &pay.VerifiedAt, &pay.CreatedAt, &pay.UpdatedAt,
+			); err == nil {
+				r.Payments = append(r.Payments, pay)
+			}
+		}
+	}
+
+	return &r, nil
+}
+
+// GetParticipantRegistrations returns all registrations where the authenticated email is the leader or a team member.
+func (s *RegistrationService) GetParticipantRegistrations(ctx context.Context, email string) ([]models.Registration, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT DISTINCT r.id, r.created_at
+		FROM registrations r
+		LEFT JOIN participants p ON p.registration_id = r.id
+		WHERE LOWER(r.team_leader_email) = LOWER($1) OR LOWER(p.email) = LOWER($1)
+		ORDER BY r.created_at DESC
+	`, email)
+	if err != nil {
+		return nil, err
+	}
+	var ids []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		var createdAt time.Time
+		if err := rows.Scan(&id, &createdAt); err == nil {
+			ids = append(ids, id)
+		}
+	}
+	rows.Close()
+
+	out := make([]models.Registration, 0, len(ids))
+	for _, id := range ids {
+		reg, err := s.GetRegistrationByID(ctx, id)
+		if err == nil {
+			out = append(out, *reg)
+		}
+	}
+	return out, nil
+}
+
+func (s *RegistrationService) IsEmailInRegistration(ctx context.Context, regID uuid.UUID, email string) (bool, bool, error) {
+	var isLeader, isMember bool
+	err := s.pool.QueryRow(ctx, `
+		SELECT
+			EXISTS(SELECT 1 FROM registrations WHERE id = $1 AND LOWER(team_leader_email) = LOWER($2)),
+			EXISTS(SELECT 1 FROM participants WHERE registration_id = $1 AND LOWER(email) = LOWER($2))
+	`, regID, email).Scan(&isLeader, &isMember)
+	return isLeader, isMember, err
+}

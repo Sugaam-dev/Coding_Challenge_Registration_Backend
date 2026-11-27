@@ -1,0 +1,158 @@
+package routes
+
+import (
+	"net/http"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	chimw "github.com/go-chi/chi/v5/middleware"
+	"github.com/go-chi/cors"
+	"github.com/pmrg/code-for-society/backend/internal/config"
+	"github.com/pmrg/code-for-society/backend/internal/database"
+	"github.com/pmrg/code-for-society/backend/internal/handlers"
+	"github.com/pmrg/code-for-society/backend/internal/httputil"
+	"github.com/pmrg/code-for-society/backend/internal/middleware"
+	"github.com/pmrg/code-for-society/backend/internal/models"
+	"github.com/pmrg/code-for-society/backend/internal/services"
+)
+
+type Dependencies struct {
+	Config       *config.Config
+	Cache        database.CacheStore
+	AuthService  *services.AuthService
+	AuthHandler  *handlers.AuthHandler
+	Public       *handlers.PublicHandler
+	Registration *handlers.RegistrationHandler
+	Payment      *handlers.PaymentHandler
+	Admin        *handlers.AdminHandler
+	Analytics    *handlers.AnalyticsHandler
+	HealthCheck  func(r *http.Request) error
+}
+
+func NewRouter(d Dependencies) http.Handler {
+	r := chi.NewRouter()
+
+	r.Use(chimw.RequestID)
+	r.Use(chimw.RealIP)
+	r.Use(chimw.Recoverer)
+	r.Use(middleware.SecurityHeaders)
+	r.Use(middleware.MaxBodySize(1 << 20)) // 1 MiB limit
+
+	r.Use(cors.Handler(cors.Options{
+		AllowedOrigins:   d.Config.AllowedOrigins,
+		AllowedMethods:   []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
+		AllowedHeaders:   []string{"Accept", "Authorization", "Content-Type", "X-CSRF-Token", "Idempotency-Key"},
+		ExposedHeaders:   []string{"Content-Disposition"},
+		AllowCredentials: true,
+		MaxAge:           300,
+	}))
+
+	r.Use(middleware.CSRFProtect(d.Config))
+
+	r.Route("/api/v1", func(api chi.Router) {
+		// Health check
+		api.Get("/health", func(w http.ResponseWriter, r *http.Request) {
+			if d.HealthCheck != nil {
+				if err := d.HealthCheck(r); err != nil {
+					httputil.Error(w, http.StatusServiceUnavailable, "DB_UNAVAILABLE", "Database health check failed.")
+					return
+				}
+			}
+			httputil.JSON(w, http.StatusOK, map[string]string{
+				"status":      "ok",
+				"environment": d.Config.AppEnv,
+			})
+		})
+
+		// Public Event & Challenge endpoints
+		api.Get("/events/current", d.Public.GetEvent)
+		api.Get("/challenges", d.Public.ListChallenges)
+		api.Get("/challenges/{slug}", d.Public.GetChallenge)
+		api.With(middleware.RateLimit(d.Cache, "contact", 10, time.Minute)).Post("/contact", d.Public.SubmitContact)
+		api.With(middleware.RateLimit(d.Cache, "analytics", 60, time.Minute)).Post("/analytics/track", d.Analytics.Track)
+
+		// Authentication endpoints (Participant & Session management)
+		api.Route("/auth", func(ar chi.Router) {
+			ar.Get("/csrf", d.AuthHandler.GetCSRF)
+			ar.With(middleware.RateLimit(d.Cache, "otp_send", 10, 5*time.Minute)).Post("/register", d.AuthHandler.Register)
+			ar.With(middleware.RateLimit(d.Cache, "otp_send", 10, 5*time.Minute)).Post("/send-otp", d.AuthHandler.SendOTP)
+			ar.With(middleware.RateLimit(d.Cache, "otp_verify", 15, 5*time.Minute)).Post("/verify-otp", d.AuthHandler.VerifyOTP)
+			ar.With(middleware.RateLimit(d.Cache, "login", 15, 5*time.Minute)).Post("/login", d.AuthHandler.ParticipantLogin)
+			ar.Post("/refresh", d.AuthHandler.Refresh)
+			ar.With(middleware.OptionalParticipant(d.Config)).Post("/logout", d.AuthHandler.Logout)
+
+			ar.Group(func(pr chi.Router) {
+				pr.Use(middleware.RequireParticipant(d.Config, d.AuthService.IsParticipantSessionActive))
+				pr.Post("/logout-all", d.AuthHandler.LogoutAll)
+				pr.Get("/me", d.AuthHandler.Me)
+				pr.Get("/sessions", d.AuthHandler.ListSessions)
+				pr.Delete("/sessions/{session_id}", d.AuthHandler.DeleteSession)
+			})
+		})
+
+		// Protected Participant Registration & Draft routes
+		api.Route("/registrations", func(rr chi.Router) {
+			rr.Use(middleware.RequireParticipant(d.Config, d.AuthService.IsParticipantSessionActive))
+			rr.Get("/draft", d.Registration.GetDraft)
+			rr.Put("/draft", d.Registration.SaveDraft)
+			rr.Post("/", d.Registration.SubmitRegistration)
+			rr.Get("/me", d.Registration.GetMyRegistrations)
+			rr.Get("/{id}", d.Registration.GetRegistration)
+			rr.Get("/{id}/pdf", d.Registration.DownloadConfirmationPDF)
+		})
+
+		// Payment routes
+		api.Route("/payments", func(pr chi.Router) {
+			pr.Post("/webhook", d.Payment.Webhook)
+			pr.Group(func(authPay chi.Router) {
+				authPay.Use(middleware.RequireParticipant(d.Config, d.AuthService.IsParticipantSessionActive))
+				authPay.Post("/create-order", d.Payment.CreateOrder)
+				authPay.Post("/verify", d.Payment.VerifyPayment)
+				authPay.Get("/status/{order_id}", d.Payment.GetStatus)
+			})
+		})
+
+		// Separate Admin Authentication & RBAC routes
+		api.Route("/admin", func(adm chi.Router) {
+			adm.With(middleware.RateLimit(d.Cache, "admin_login", 10, 5*time.Minute)).Post("/auth/login", d.AuthHandler.AdminLogin)
+			adm.Post("/auth/refresh", d.AuthHandler.AdminRefresh)
+			adm.Post("/auth/logout", d.AuthHandler.AdminLogout)
+
+			adm.Group(func(prot chi.Router) {
+				prot.Use(middleware.RequireAdmin(d.Config, d.AuthService.IsAdminSessionActive))
+
+				prot.Get("/auth/me", d.AuthHandler.AdminMe)
+
+				// All admin roles can read overview & registration views
+				prot.With(middleware.RequireAdminRole(
+					models.RoleSuperAdmin, models.RoleEventManager, models.RoleFinanceManager, models.RoleReadOnlyAnalyst,
+				)).Group(func(readers chi.Router) {
+					readers.Get("/overview", d.Admin.GetOverview)
+					readers.Get("/registrations", d.Admin.ListRegistrations)
+					readers.Get("/registrations/export", d.Admin.ExportRegistrationsCSV)
+					readers.Get("/registrations/{id}", d.Admin.GetRegistrationDetail)
+					readers.Get("/audit-logs", d.Admin.ListAuditLogs)
+				})
+
+				// Financial records & reconciliation restricted to Super Admin & Finance Manager
+				prot.With(middleware.RequireAdminRole(
+					models.RoleSuperAdmin, models.RoleFinanceManager,
+				)).Group(func(fin chi.Router) {
+					fin.Get("/payments", d.Admin.ListPayments)
+					fin.Post("/payments/{order_id}/reconcile", d.Admin.ReconcilePayment)
+				})
+
+				// Event configuration & notifications restricted to Super Admin & Event Manager
+				prot.With(middleware.RequireAdminRole(
+					models.RoleSuperAdmin, models.RoleEventManager,
+				)).Group(func(evt chi.Router) {
+					evt.Put("/event-config", d.Admin.UpdateEventConfig)
+					evt.Put("/challenges/{slug}", d.Admin.UpdateChallenge)
+					evt.Post("/notifications/send", d.Admin.SendNotification)
+				})
+			})
+		})
+	})
+
+	return r
+}

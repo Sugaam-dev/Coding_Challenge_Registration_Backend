@@ -1,0 +1,186 @@
+package handlers
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+	"github.com/pmrg/code-for-society/backend/internal/httputil"
+	"github.com/pmrg/code-for-society/backend/internal/middleware"
+	"github.com/pmrg/code-for-society/backend/internal/services"
+)
+
+type RegistrationHandler struct {
+	regSvc   *services.RegistrationService
+	eventSvc *services.EventService
+}
+
+func NewRegistrationHandler(regSvc *services.RegistrationService, eventSvc *services.EventService) *RegistrationHandler {
+	return &RegistrationHandler{regSvc: regSvc, eventSvc: eventSvc}
+}
+
+func (h *RegistrationHandler) SaveDraft(w http.ResponseWriter, r *http.Request) {
+	claims, ok := middleware.GetClaims(r.Context())
+	if !ok {
+		httputil.Error(w, http.StatusUnauthorized, "UNAUTHORIZED", "Please verify your email to save your draft.")
+		return
+	}
+	uid, _ := uuid.Parse(claims.UserID)
+
+	var req services.SaveDraftInput
+	if err := httputil.DecodeJSON(r, &req); err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid draft payload.")
+		return
+	}
+	draft, err := h.regSvc.SaveDraft(r.Context(), uid, claims.Email, req)
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "DRAFT_SAVE_ERROR", "Failed to save registration draft.")
+		return
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"draft": draft})
+}
+
+func (h *RegistrationHandler) GetDraft(w http.ResponseWriter, r *http.Request) {
+	claims, ok := middleware.GetClaims(r.Context())
+	if !ok {
+		httputil.Error(w, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required.")
+		return
+	}
+	draft, err := h.regSvc.GetActiveDraft(r.Context(), claims.Email)
+	if err != nil {
+		if errors.Is(err, services.ErrDraftNotFound) {
+			httputil.JSON(w, http.StatusOK, map[string]interface{}{"draft": nil})
+			return
+		}
+		httputil.Error(w, http.StatusInternalServerError, "DRAFT_FETCH_ERROR", "Failed to fetch draft.")
+		return
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"draft": draft})
+}
+
+func (h *RegistrationHandler) SubmitRegistration(w http.ResponseWriter, r *http.Request) {
+	claims, ok := middleware.GetClaims(r.Context())
+	if !ok {
+		httputil.Error(w, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required.")
+		return
+	}
+	uid, _ := uuid.Parse(claims.UserID)
+
+	var req services.SubmitRegistrationInput
+	if err := httputil.DecodeJSON(r, &req); err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid registration payload.")
+		return
+	}
+
+	reg, err := h.regSvc.CreateOrUpdatePendingRegistration(r.Context(), uid, claims.Email, req, httputil.ClientIP(r), r.UserAgent())
+	if err != nil {
+		var valErr *services.ValidationError
+		switch {
+		case errors.As(err, &valErr):
+			httputil.Error(w, http.StatusUnprocessableEntity, "VALIDATION_ERROR", "Please fix the highlighted registration fields.", valErr.Fields)
+		case errors.Is(err, services.ErrRegistrationClosed):
+			httputil.Error(w, http.StatusForbidden, "REGISTRATION_CLOSED", err.Error())
+		case errors.Is(err, services.ErrCapacityReached):
+			httputil.Error(w, http.StatusConflict, "CAPACITY_REACHED", err.Error())
+		case errors.Is(err, services.ErrDuplicateRegistration):
+			httputil.Error(w, http.StatusConflict, "DUPLICATE_REGISTRATION", err.Error())
+		case errors.Is(err, services.ErrPendingPaymentExists):
+			httputil.Error(w, http.StatusConflict, "PENDING_PAYMENT_EXISTS", err.Error())
+		case errors.Is(err, services.ErrChallengeNotFound):
+			httputil.Error(w, http.StatusBadRequest, "INVALID_CHALLENGE", "Selected challenge does not exist.")
+		default:
+			httputil.Error(w, http.StatusInternalServerError, "REGISTRATION_ERROR", "Unable to save registration.")
+		}
+		return
+	}
+
+	httputil.JSON(w, http.StatusCreated, map[string]interface{}{"registration": reg})
+}
+
+func (h *RegistrationHandler) GetMyRegistrations(w http.ResponseWriter, r *http.Request) {
+	claims, ok := middleware.GetClaims(r.Context())
+	if !ok {
+		httputil.Error(w, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required.")
+		return
+	}
+	regs, err := h.regSvc.GetParticipantRegistrations(r.Context(), claims.Email)
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "FETCH_ERROR", "Failed to load registrations.")
+		return
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"registrations": regs})
+}
+
+func (h *RegistrationHandler) GetRegistration(w http.ResponseWriter, r *http.Request) {
+	claims, ok := middleware.GetClaims(r.Context())
+	if !ok {
+		httputil.Error(w, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required.")
+		return
+	}
+	regID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_ID", "Invalid registration ID.")
+		return
+	}
+
+	isLeader, isMember, err := h.regSvc.IsEmailInRegistration(r.Context(), regID, claims.Email)
+	if err != nil || (!isLeader && !isMember) {
+		httputil.Error(w, http.StatusForbidden, "FORBIDDEN", "You do not have access to this registration.")
+		return
+	}
+
+	reg, err := h.regSvc.GetRegistrationByID(r.Context(), regID)
+	if err != nil {
+		httputil.Error(w, http.StatusNotFound, "NOT_FOUND", "Registration not found.")
+		return
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"registration": reg})
+}
+
+func (h *RegistrationHandler) DownloadConfirmationPDF(w http.ResponseWriter, r *http.Request) {
+	claims, ok := middleware.GetClaims(r.Context())
+	if !ok {
+		httputil.Error(w, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required.")
+		return
+	}
+	regID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_ID", "Invalid registration ID.")
+		return
+	}
+
+	isLeader, isMember, err := h.regSvc.IsEmailInRegistration(r.Context(), regID, claims.Email)
+	if err != nil || (!isLeader && !isMember) {
+		httputil.Error(w, http.StatusForbidden, "FORBIDDEN", "You do not have access to this registration.")
+		return
+	}
+
+	reg, err := h.regSvc.GetRegistrationByID(r.Context(), regID)
+	if err != nil {
+		httputil.Error(w, http.StatusNotFound, "NOT_FOUND", "Registration not found.")
+		return
+	}
+	if reg.RegistrationStatus != "CONFIRMED" {
+		httputil.Error(w, http.StatusConflict, "NOT_CONFIRMED", "Confirmation PDF is available only after payment verification.")
+		return
+	}
+
+	ev, err := h.eventSvc.GetPrimaryEvent(r.Context())
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "PDF_ERROR", "Failed to load event metadata.")
+		return
+	}
+
+	pdfBytes, err := services.GenerateRegistrationPDF(ev, reg)
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "PDF_ERROR", "Failed to generate confirmation PDF.")
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/pdf")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s-confirmation.pdf\"", reg.RegistrationCode))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(pdfBytes)
+}
