@@ -408,6 +408,11 @@ func (s *AuthService) RefreshParticipantSession(ctx context.Context, refreshRaw,
 }
 
 func (s *AuthService) IsParticipantSessionActive(ctx context.Context, sessionID uuid.UUID) (bool, error) {
+	cacheKey := "sess:p:" + sessionID.String()
+	if val, hit, err := s.cache.Get(ctx, cacheKey); err == nil && hit {
+		return val == "1", nil
+	}
+
 	var active bool
 	err := s.pool.QueryRow(ctx, `
 		SELECT EXISTS(
@@ -415,6 +420,9 @@ func (s *AuthService) IsParticipantSessionActive(ctx context.Context, sessionID 
 			WHERE id = $1 AND revoked_at IS NULL AND expires_at > NOW()
 		)
 	`, sessionID).Scan(&active)
+	if err == nil && active {
+		_ = s.cache.Set(ctx, cacheKey, "1", 30*time.Second)
+	}
 	return active, err
 }
 
@@ -470,6 +478,7 @@ func (s *AuthService) RevokeParticipantSession(ctx context.Context, userID, sess
 	if err != nil {
 		return err
 	}
+	_ = s.cache.Delete(ctx, "sess:p:"+sessionID.String())
 	if tag.RowsAffected() == 0 {
 		return ErrSessionNotFound
 	}
@@ -477,12 +486,23 @@ func (s *AuthService) RevokeParticipantSession(ctx context.Context, userID, sess
 }
 
 func (s *AuthService) RevokeAllParticipantSessions(ctx context.Context, userID uuid.UUID) error {
-	_, err := s.pool.Exec(ctx, `
+	rows, err := s.pool.Query(ctx, `
 		UPDATE user_sessions
 		SET revoked_at = NOW(), revoked_reason = 'user_logout_all'
 		WHERE user_id = $1 AND revoked_at IS NULL
+		RETURNING id
 	`, userID)
-	return err
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var sid uuid.UUID
+		if rows.Scan(&sid) == nil {
+			_ = s.cache.Delete(ctx, "sess:p:"+sid.String())
+		}
+	}
+	return rows.Err()
 }
 
 // --- Admin Authentication (Separate from Participant Login) ---
@@ -645,6 +665,11 @@ func (s *AuthService) RefreshAdminSession(ctx context.Context, refreshRaw, ip, u
 }
 
 func (s *AuthService) IsAdminSessionActive(ctx context.Context, sessionID uuid.UUID) (bool, error) {
+	cacheKey := "sess:a:" + sessionID.String()
+	if val, hit, err := s.cache.Get(ctx, cacheKey); err == nil && hit {
+		return val == "1", nil
+	}
+
 	var active bool
 	err := s.pool.QueryRow(ctx, `
 		SELECT EXISTS(
@@ -653,6 +678,9 @@ func (s *AuthService) IsAdminSessionActive(ctx context.Context, sessionID uuid.U
 			WHERE s.id = $1 AND s.revoked_at IS NULL AND s.expires_at > NOW() AND a.is_active = TRUE
 		)
 	`, sessionID).Scan(&active)
+	if err == nil && active {
+		_ = s.cache.Set(ctx, cacheKey, "1", 30*time.Second)
+	}
 	return active, err
 }
 
@@ -674,5 +702,6 @@ func (s *AuthService) RevokeAdminSession(ctx context.Context, adminID, sessionID
 		SET revoked_at = NOW(), revoked_reason = 'admin_logout'
 		WHERE id = $1 AND admin_user_id = $2 AND revoked_at IS NULL
 	`, sessionID, adminID)
+	_ = s.cache.Delete(ctx, "sess:a:"+sessionID.String())
 	return err
 }

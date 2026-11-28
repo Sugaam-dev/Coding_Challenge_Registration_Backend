@@ -67,21 +67,54 @@ func DecodeJSONLenient(r *http.Request, dst interface{}) error {
 }
 
 func ClientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		parts := strings.Split(xff, ",")
-		if len(parts) > 0 {
-			ip := strings.TrimSpace(parts[0])
-			if ip != "" {
-				return ip
+	return ClientIPWithTrusted(r, nil)
+}
+
+// ClientIPWithTrusted extracts the client IP, honoring X-Forwarded-For / X-Real-IP
+// only when the immediate peer (r.RemoteAddr) belongs to a configured trusted proxy CIDR.
+func ClientIPWithTrusted(r *http.Request, trustedProxies []*net.IPNet) string {
+	remoteIP := remoteHostIP(r.RemoteAddr)
+	if len(trustedProxies) > 0 && isTrustedIP(remoteIP, trustedProxies) {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			parts := strings.Split(xff, ",")
+			// Walk right-to-left to find the first untrusted IP (closest client IP not added by a trusted proxy).
+			for i := len(parts) - 1; i >= 0; i-- {
+				candidate := strings.TrimSpace(parts[i])
+				if candidate == "" {
+					continue
+				}
+				if !isTrustedIP(candidate, trustedProxies) {
+					return candidate
+				}
+			}
+			if first := strings.TrimSpace(parts[0]); first != "" {
+				return first
 			}
 		}
+		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+			return xri
+		}
 	}
-	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-		return xri
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	return remoteIP
+}
+
+func remoteHostIP(remoteAddr string) string {
+	host, _, err := net.SplitHostPort(remoteAddr)
 	if err == nil {
 		return host
 	}
-	return r.RemoteAddr
+	return remoteAddr
+}
+
+func isTrustedIP(rawIP string, trusted []*net.IPNet) bool {
+	ip := net.ParseIP(strings.TrimSpace(rawIP))
+	if ip == nil {
+		return false
+	}
+	for _, n := range trusted {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }

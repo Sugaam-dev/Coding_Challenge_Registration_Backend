@@ -1,11 +1,15 @@
 package middleware
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -75,17 +79,72 @@ func (s *statusRecorder) WriteHeader(code int) {
 	s.ResponseWriter.WriteHeader(code)
 }
 
-// RateLimit enforces a fixed-window request limit backed by Redis or MemoryStore.
-func RateLimit(store database.CacheStore, prefix string, maxRequests int64, window time.Duration) func(http.Handler) http.Handler {
+// RateLimit enforces a sliding-window request limit backed by Redis or MemoryStore.
+func RateLimit(store database.CacheStore, prefix string, maxRequests int64, window time.Duration, trusted ...*config.Config) func(http.Handler) http.Handler {
+	var cfg *config.Config
+	if len(trusted) > 0 {
+		cfg = trusted[0]
+	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			ip := httputil.ClientIP(r)
+			var ip string
+			if cfg != nil {
+				ip = httputil.ClientIPWithTrusted(r, cfg.TrustedProxies)
+			} else {
+				ip = httputil.ClientIP(r)
+			}
 			key := fmt.Sprintf("rl:%s:%s", prefix, ip)
-			count, err := store.IncrWithTTL(r.Context(), key, window)
-			if err == nil && count > maxRequests {
-				w.Header().Set("Retry-After", fmt.Sprintf("%d", int(window.Seconds())))
-				httputil.Error(w, http.StatusTooManyRequests, "RATE_LIMITED", "Too many requests. Please try again shortly.")
-				return
+			allowed, remaining, retryAfter, err := store.AllowSlidingWindow(r.Context(), key, maxRequests, window)
+			if err == nil {
+				w.Header().Set("X-RateLimit-Limit", strconv.FormatInt(maxRequests, 10))
+				w.Header().Set("X-RateLimit-Remaining", strconv.FormatInt(remaining, 10))
+				if !allowed {
+					secs := int(retryAfter.Seconds())
+					if secs < 1 {
+						secs = 1
+					}
+					w.Header().Set("Retry-After", strconv.Itoa(secs))
+					httputil.Error(w, http.StatusTooManyRequests, "RATE_LIMITED", "Too many requests. Please try again shortly.")
+					return
+				}
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// RateLimitEmail enforces a sliding-window per-email limit on JSON auth endpoints without consuming r.Body.
+func RateLimitEmail(store database.CacheStore, prefix string, maxRequests int64, window time.Duration) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Body != nil {
+				bodyBytes, err := io.ReadAll(r.Body)
+				if err == nil {
+					r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+					var payload struct {
+						Email string `json:"email"`
+					}
+					if json.Unmarshal(bodyBytes, &payload) == nil {
+						email := strings.ToLower(strings.TrimSpace(payload.Email))
+						if email != "" {
+							key := fmt.Sprintf("rl_email:%s:%s", prefix, auth.HashToken(email))
+							allowed, remaining, retryAfter, rlErr := store.AllowSlidingWindow(r.Context(), key, maxRequests, window)
+							if rlErr == nil {
+								w.Header().Set("X-RateLimit-Limit", strconv.FormatInt(maxRequests, 10))
+								w.Header().Set("X-RateLimit-Remaining", strconv.FormatInt(remaining, 10))
+								if !allowed {
+									secs := int(retryAfter.Seconds())
+									if secs < 1 {
+										secs = 1
+									}
+									w.Header().Set("Retry-After", strconv.Itoa(secs))
+									httputil.Error(w, http.StatusTooManyRequests, "RATE_LIMITED", "Too many attempts for this email. Please try again shortly.")
+									return
+								}
+							}
+						}
+					}
+				}
 			}
 			next.ServeHTTP(w, r)
 		})

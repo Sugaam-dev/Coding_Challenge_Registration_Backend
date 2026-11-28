@@ -14,6 +14,7 @@ import (
 type CacheStore interface {
 	Ping(ctx context.Context) error
 	IncrWithTTL(ctx context.Context, key string, ttl time.Duration) (int64, error)
+	AllowSlidingWindow(ctx context.Context, key string, limit int64, window time.Duration) (allowed bool, remaining int64, retryAfter time.Duration, err error)
 	Get(ctx context.Context, key string) (string, bool, error)
 	Set(ctx context.Context, key string, value string, ttl time.Duration) error
 	Delete(ctx context.Context, key string) error
@@ -62,6 +63,45 @@ func (r *RedisStore) IncrWithTTL(ctx context.Context, key string, ttl time.Durat
 	return incr.Val(), nil
 }
 
+var slidingWindowLua = redis.NewScript(`
+local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local window = tonumber(ARGV[2])
+local limit = tonumber(ARGV[3])
+local member = ARGV[4]
+
+redis.call('ZREMRANGEBYSCORE', key, 0, now - window)
+local count = redis.call('ZCARD', key)
+if count >= limit then
+	local oldest = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')
+	local retry = window
+	if oldest[2] then
+		retry = math.max(1, (tonumber(oldest[2]) + window) - now)
+	end
+	return {0, 0, retry}
+end
+redis.call('ZADD', key, now, member)
+redis.call('PEXPIRE', key, window)
+return {1, limit - (count + 1), 0}
+`)
+
+func (r *RedisStore) AllowSlidingWindow(ctx context.Context, key string, limit int64, window time.Duration) (bool, int64, time.Duration, error) {
+	nowMs := time.Now().UnixMilli()
+	winMs := window.Milliseconds()
+	if winMs <= 0 {
+		winMs = 1000
+	}
+	member := fmt.Sprintf("%d-%d", nowMs, time.Now().UnixNano())
+	res, err := slidingWindowLua.Run(ctx, r.client, []string{key}, nowMs, winMs, limit, member).Int64Slice()
+	if err != nil {
+		return true, limit, 0, err
+	}
+	if len(res) < 3 {
+		return true, limit, 0, nil
+	}
+	return res[0] == 1, res[1], time.Duration(res[2]) * time.Millisecond, nil
+}
+
 func (r *RedisStore) Get(ctx context.Context, key string) (string, bool, error) {
 	val, err := r.client.Get(ctx, key).Result()
 	if err == redis.Nil {
@@ -93,13 +133,15 @@ type memEntry struct {
 
 // MemoryStore provides thread-safe TTL storage for unit tests and local dev without Redis.
 type MemoryStore struct {
-	mu    sync.Mutex
-	items map[string]memEntry
+	mu      sync.Mutex
+	items   map[string]memEntry
+	windows map[string][]time.Time
 }
 
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		items: make(map[string]memEntry),
+		items:   make(map[string]memEntry),
+		windows: make(map[string][]time.Time),
 	}
 }
 
@@ -119,6 +161,33 @@ func (m *MemoryStore) IncrWithTTL(ctx context.Context, key string, ttl time.Dura
 	}
 	m.items[key] = entry
 	return entry.counter, nil
+}
+
+func (m *MemoryStore) AllowSlidingWindow(ctx context.Context, key string, limit int64, window time.Duration) (bool, int64, time.Duration, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now()
+	cutoff := now.Add(-window)
+	ts := m.windows[key]
+	valid := ts[:0]
+	for _, t := range ts {
+		if t.After(cutoff) {
+			valid = append(valid, t)
+		}
+	}
+	if int64(len(valid)) >= limit {
+		m.windows[key] = valid
+		retry := window
+		if len(valid) > 0 {
+			if rem := valid[0].Add(window).Sub(now); rem > 0 {
+				retry = rem
+			}
+		}
+		return false, 0, retry, nil
+	}
+	valid = append(valid, now)
+	m.windows[key] = valid
+	return true, limit - int64(len(valid)), 0, nil
 }
 
 func (m *MemoryStore) Get(ctx context.Context, key string) (string, bool, error) {

@@ -208,12 +208,21 @@ func (s *RegistrationService) ValidateRegistrationInput(in *SubmitRegistrationIn
 			if p.GraduationYear == nil || *p.GraduationYear < 2020 || *p.GraduationYear > 2035 {
 				errs[prefix+".graduation_year"] = "Valid expected graduation year is required."
 			}
+			if strings.TrimSpace(p.CollegeCity) == "" {
+				errs[prefix+".college_city"] = "College city is required."
+			}
+			if strings.TrimSpace(p.CollegeState) == "" {
+				errs[prefix+".college_state"] = "College state is required."
+			}
 		case "recent_graduate":
 			if strings.TrimSpace(p.CollegeName) == "" {
 				errs[prefix+".college_name"] = "College/University is required."
 			}
 			if strings.TrimSpace(p.Degree) == "" {
 				errs[prefix+".degree"] = "Degree is required."
+			}
+			if strings.TrimSpace(p.Branch) == "" {
+				errs[prefix+".branch"] = "Branch is required."
 			}
 			if p.GraduationYear == nil || *p.GraduationYear < 2015 || *p.GraduationYear > 2030 {
 				errs[prefix+".graduation_year"] = "Valid graduation year is required."

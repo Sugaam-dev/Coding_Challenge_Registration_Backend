@@ -57,6 +57,7 @@ func main() {
 	}
 
 	notifSvc := notifications.NewService(pool, cfg, logger)
+	defer notifSvc.Close()
 	auditSvc := services.NewAuditService(pool, logger)
 	authSvc := services.NewAuthService(pool, cache, cfg, notifSvc, auditSvc, logger)
 	eventSvc := services.NewEventService(pool)
@@ -69,6 +70,13 @@ func main() {
 		logger.Error("failed to bootstrap admin", "error", err)
 	}
 
+	metrics := middleware.NewMetricsRegistry()
+	metrics.DBStats = func() (int32, int32, int32) {
+		st := pool.Stat()
+		return st.TotalConns(), st.IdleConns(), st.AcquiredConns()
+	}
+	metrics.QueueStats = notifSvc.QueueStats
+
 	router := routes.NewRouter(routes.Dependencies{
 		Config:       cfg,
 		Cache:        cache,
@@ -79,6 +87,7 @@ func main() {
 		Payment:      handlers.NewPaymentHandler(paySvc, regSvc),
 		Admin:        handlers.NewAdminHandler(adminSvc, analyticsSvc, regSvc, paySvc, eventSvc, notifSvc, auditSvc),
 		Analytics:    handlers.NewAnalyticsHandler(analyticsSvc),
+		Metrics:      metrics,
 		HealthCheck: func(r *http.Request) error {
 			return pool.Ping(r.Context())
 		},

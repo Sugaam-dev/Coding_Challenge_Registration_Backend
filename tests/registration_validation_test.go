@@ -22,6 +22,8 @@ func TestRegistrationTeamValidationRules(t *testing.T) {
 		Branch:              "CSE",
 		CurrentYearOfStudy:  "3rd Year",
 		GraduationYear:      intPtr(2027),
+		CollegeCity:         "New Delhi",
+		CollegeState:        "Delhi",
 		City:                "New Delhi",
 		State:               "Delhi",
 		Country:             "India",

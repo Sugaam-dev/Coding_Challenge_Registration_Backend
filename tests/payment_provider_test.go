@@ -5,7 +5,9 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
+	"strconv"
 	"testing"
+	"time"
 
 	"github.com/pmrg/code-for-society/backend/internal/config"
 	"github.com/pmrg/code-for-society/backend/internal/payments"
@@ -59,7 +61,7 @@ func TestCashfreeWebhookSignatureVerification(t *testing.T) {
 	}
 	cf := payments.NewCashfreeProvider(cfg)
 
-	ts := "1700000000"
+	ts := strconv.FormatInt(time.Now().Unix(), 10)
 	body := []byte(`{"data":{"order":{"order_id":"ORD-CF-1","order_amount":1499,"order_currency":"INR"},"payment":{"cf_payment_id":"CF999","payment_status":"SUCCESS","payment_message":"Transaction Successful"}}}`)
 
 	mac := hmac.New(sha256.New, []byte(secret))
@@ -83,5 +85,18 @@ func TestCashfreeWebhookSignatureVerification(t *testing.T) {
 		"x-webhook-signature": "invalid-sig",
 	}, body); err == nil {
 		t.Fatal("expected invalid signature to be rejected")
+	}
+
+	// Stale timestamp must be rejected to prevent replay attacks
+	staleTS := "1700000000"
+	staleMac := hmac.New(sha256.New, []byte(secret))
+	staleMac.Write([]byte(staleTS))
+	staleMac.Write(body)
+	staleSig := base64.StdEncoding.EncodeToString(staleMac.Sum(nil))
+	if _, err := cf.VerifyWebhookSignature(map[string]string{
+		"x-webhook-timestamp": staleTS,
+		"x-webhook-signature": staleSig,
+	}, body); err == nil {
+		t.Fatal("expected stale webhook timestamp to be rejected")
 	}
 }

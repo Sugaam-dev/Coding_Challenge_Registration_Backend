@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -224,6 +225,10 @@ func (c *CashfreeProvider) VerifyWebhookSignature(headers map[string]string, bod
 		return nil, errors.New("missing cashfree webhook signature headers")
 	}
 
+	if err := verifyWebhookTimestampFresh(ts, 5*time.Minute); err != nil {
+		return nil, err
+	}
+
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write([]byte(ts))
 	mac.Write(body)
@@ -272,4 +277,29 @@ func (c *CashfreeProvider) VerifyWebhookSignature(headers map[string]string, bod
 		Currency:          payload.Data.Order.OrderCurrency,
 		FailureReason:     payload.Data.Payment.PaymentMessage,
 	}, nil
+}
+
+func verifyWebhookTimestampFresh(rawTS string, maxSkew time.Duration) error {
+	trimmed := strings.TrimSpace(rawTS)
+	var tsTime time.Time
+	if n, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
+		if n > 1e12 {
+			tsTime = time.UnixMilli(n)
+		} else {
+			tsTime = time.Unix(n, 0)
+		}
+	} else if parsed, err := time.Parse(time.RFC3339, trimmed); err == nil {
+		tsTime = parsed
+	} else {
+		return errors.New("invalid webhook timestamp format")
+	}
+
+	skew := time.Since(tsTime)
+	if skew < 0 {
+		skew = -skew
+	}
+	if skew > maxSkew {
+		return errors.New("stale webhook timestamp (possible replay attack)")
+	}
+	return nil
 }

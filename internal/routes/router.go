@@ -26,6 +26,7 @@ type Dependencies struct {
 	Payment      *handlers.PaymentHandler
 	Admin        *handlers.AdminHandler
 	Analytics    *handlers.AnalyticsHandler
+	Metrics      *middleware.MetricsRegistry
 	HealthCheck  func(r *http.Request) error
 }
 
@@ -33,8 +34,10 @@ func NewRouter(d Dependencies) http.Handler {
 	r := chi.NewRouter()
 
 	r.Use(chimw.RequestID)
-	r.Use(chimw.RealIP)
 	r.Use(chimw.Recoverer)
+	if d.Metrics != nil {
+		r.Use(d.Metrics.Middleware)
+	}
 	r.Use(middleware.SecurityHeaders)
 	r.Use(middleware.MaxBodySize(1 << 20)) // 1 MiB limit
 
@@ -50,7 +53,7 @@ func NewRouter(d Dependencies) http.Handler {
 	r.Use(middleware.CSRFProtect(d.Config))
 
 	r.Route("/api/v1", func(api chi.Router) {
-		// Health check
+		// Health check & Prometheus metrics
 		api.Get("/health", func(w http.ResponseWriter, r *http.Request) {
 			if d.HealthCheck != nil {
 				if err := d.HealthCheck(r); err != nil {
@@ -63,22 +66,40 @@ func NewRouter(d Dependencies) http.Handler {
 				"environment": d.Config.AppEnv,
 			})
 		})
+		if d.Metrics != nil {
+			api.Get("/metrics", d.Metrics.Handler)
+		}
 
-		// Public Event & Challenge endpoints
-		api.Get("/events/current", d.Public.GetEvent)
-		api.Get("/challenges", d.Public.ListChallenges)
-		api.Get("/challenges/{slug}", d.Public.GetChallenge)
-		api.With(middleware.RateLimit(d.Cache, "contact", 10, time.Minute)).Post("/contact", d.Public.SubmitContact)
-		api.With(middleware.RateLimit(d.Cache, "analytics", 60, time.Minute)).Post("/analytics/track", d.Analytics.Track)
+		// Public Event & Challenge endpoints (global sliding-window rate limit applied)
+		api.Group(func(pub chi.Router) {
+			pub.Use(middleware.RateLimit(d.Cache, "global", 180, time.Minute, d.Config))
+			pub.Get("/events/current", d.Public.GetEvent)
+			pub.Get("/challenges", d.Public.ListChallenges)
+			pub.Get("/challenges/{slug}", d.Public.GetChallenge)
+			pub.With(middleware.RateLimit(d.Cache, "contact", 10, time.Minute, d.Config)).Post("/contact", d.Public.SubmitContact)
+			pub.With(middleware.RateLimit(d.Cache, "analytics", 60, time.Minute, d.Config)).Post("/analytics/track", d.Analytics.Track)
+		})
 
 		// Authentication endpoints (Participant & Session management)
 		api.Route("/auth", func(ar chi.Router) {
 			ar.Get("/csrf", d.AuthHandler.GetCSRF)
-			ar.With(middleware.RateLimit(d.Cache, "otp_send", 10, 5*time.Minute)).Post("/register", d.AuthHandler.Register)
-			ar.With(middleware.RateLimit(d.Cache, "otp_send", 10, 5*time.Minute)).Post("/send-otp", d.AuthHandler.SendOTP)
-			ar.With(middleware.RateLimit(d.Cache, "otp_verify", 15, 5*time.Minute)).Post("/verify-otp", d.AuthHandler.VerifyOTP)
-			ar.With(middleware.RateLimit(d.Cache, "login", 15, 5*time.Minute)).Post("/login", d.AuthHandler.ParticipantLogin)
-			ar.Post("/refresh", d.AuthHandler.Refresh)
+			ar.With(
+				middleware.RateLimit(d.Cache, "otp_send", 10, 5*time.Minute, d.Config),
+				middleware.RateLimitEmail(d.Cache, "otp_send", 5, 5*time.Minute),
+			).Post("/register", d.AuthHandler.Register)
+			ar.With(
+				middleware.RateLimit(d.Cache, "otp_send", 10, 5*time.Minute, d.Config),
+				middleware.RateLimitEmail(d.Cache, "otp_send", 5, 5*time.Minute),
+			).Post("/send-otp", d.AuthHandler.SendOTP)
+			ar.With(
+				middleware.RateLimit(d.Cache, "otp_verify", 15, 5*time.Minute, d.Config),
+				middleware.RateLimitEmail(d.Cache, "otp_verify", 10, 5*time.Minute),
+			).Post("/verify-otp", d.AuthHandler.VerifyOTP)
+			ar.With(
+				middleware.RateLimit(d.Cache, "login", 15, 5*time.Minute, d.Config),
+				middleware.RateLimitEmail(d.Cache, "login", 10, 5*time.Minute),
+			).Post("/login", d.AuthHandler.ParticipantLogin)
+			ar.With(middleware.RateLimit(d.Cache, "refresh", 30, time.Minute, d.Config)).Post("/refresh", d.AuthHandler.Refresh)
 			ar.With(middleware.OptionalParticipant(d.Config)).Post("/logout", d.AuthHandler.Logout)
 
 			ar.Group(func(pr chi.Router) {
@@ -114,7 +135,10 @@ func NewRouter(d Dependencies) http.Handler {
 
 		// Separate Admin Authentication & RBAC routes
 		api.Route("/admin", func(adm chi.Router) {
-			adm.With(middleware.RateLimit(d.Cache, "admin_login", 10, 5*time.Minute)).Post("/auth/login", d.AuthHandler.AdminLogin)
+			adm.With(
+				middleware.RateLimit(d.Cache, "admin_login", 10, 5*time.Minute, d.Config),
+				middleware.RateLimitEmail(d.Cache, "admin_login", 6, 5*time.Minute),
+			).Post("/auth/login", d.AuthHandler.AdminLogin)
 			adm.Post("/auth/refresh", d.AuthHandler.AdminRefresh)
 			adm.Post("/auth/logout", d.AuthHandler.AdminLogout)
 

@@ -2,13 +2,17 @@ package notifications
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/smtp"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pmrg/code-for-society/backend/internal/config"
 )
@@ -35,76 +39,241 @@ type SendResult struct {
 	DeliveryStatus string `json:"delivery_status"` // SENT, LOGGED_DEV, FAILED
 }
 
+type emailJob struct {
+	notificationID uuid.UUID
+	recipient      string
+	subject        string
+	body           string
+	key            TemplateKey
+	isHighPriority bool
+}
+
 type Service struct {
-	pool   *pgxpool.Pool
-	cfg    *config.Config
-	logger *slog.Logger
+	pool           *pgxpool.Pool
+	cfg            *config.Config
+	logger         *slog.Logger
+	highPriorityCh chan emailJob
+	stdPriorityCh  chan emailJob
+	wg             sync.WaitGroup
+	closeOnce      sync.Once
 }
 
 func NewService(pool *pgxpool.Pool, cfg *config.Config, logger *slog.Logger) *Service {
-	return &Service{pool: pool, cfg: cfg, logger: logger}
+	s := &Service{
+		pool:           pool,
+		cfg:            cfg,
+		logger:         logger,
+		highPriorityCh: make(chan emailJob, 256),
+		stdPriorityCh:  make(chan emailJob, 1024),
+	}
+
+	// Dedicated high-priority workers ensure OTPs are never blocked behind bulk/standard emails.
+	for i := 0; i < 3; i++ {
+		s.wg.Add(1)
+		go s.runWorker(s.highPriorityCh, true)
+	}
+	for i := 0; i < 2; i++ {
+		s.wg.Add(1)
+		go s.runWorker(s.stdPriorityCh, false)
+	}
+	return s
+}
+
+func (s *Service) QueueStats() (highDepth int, stdDepth int) {
+	return len(s.highPriorityCh), len(s.stdPriorityCh)
+}
+
+func (s *Service) Close() {
+	s.closeOnce.Do(func() {
+		close(s.highPriorityCh)
+		close(s.stdPriorityCh)
+		done := make(chan struct{})
+		go func() {
+			s.wg.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			s.logger.Warn("notification worker shutdown timed out with pending jobs")
+		}
+	})
+}
+
+func (s *Service) runWorker(ch <-chan emailJob, highPriority bool) {
+	defer s.wg.Done()
+	for job := range ch {
+		s.deliverSMTPJob(job, highPriority)
+	}
+}
+
+func (s *Service) deliverSMTPJob(job emailJob, highPriority bool) {
+	maxAttempts := 2
+	if !highPriority {
+		maxAttempts = 1
+	}
+
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if err := s.sendSMTPWithTimeout(job.recipient, job.subject, job.body, 5*time.Second); err != nil {
+			lastErr = err
+			if attempt < maxAttempts {
+				time.Sleep(250 * time.Millisecond)
+			}
+			continue
+		}
+		lastErr = nil
+		break
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if lastErr != nil {
+		msg := lastErr.Error()
+		s.logger.Error("smtp send failed", "template", job.key, "recipient", job.recipient, "priority", highPriority, "error", lastErr)
+		if job.notificationID != uuid.Nil {
+			_, _ = s.pool.Exec(ctx, `
+				UPDATE notifications SET delivery_status = 'FAILED', error_message = $2 WHERE id = $1
+			`, job.notificationID, msg)
+		}
+		return
+	}
+
+	now := time.Now().UTC()
+	if job.notificationID != uuid.Nil {
+		_, _ = s.pool.Exec(ctx, `
+			UPDATE notifications SET delivery_status = 'SENT', sent_at = $2 WHERE id = $1
+		`, job.notificationID, now)
+	}
 }
 
 func (s *Service) SendTemplate(ctx context.Context, recipientEmail, recipientName string, key TemplateKey, vars map[string]string) SendResult {
 	subject, textBody := renderTemplate(key, recipientName, vars)
 	metaBytes, _ := json.Marshal(vars)
+	cleanEmail := strings.ToLower(strings.TrimSpace(recipientEmail))
 
 	provider := s.cfg.EmailProvider
 	if provider != "smtp" {
 		provider = "console"
 	}
 
-	status := "LOGGED_DEV"
-	var errMsg *string
-	var sentAt *time.Time
-
 	if provider == "smtp" && s.cfg.SMTPHost != "" && s.cfg.SMTPFromEmail != "" {
-		if err := s.sendSMTP(recipientEmail, subject, textBody); err != nil {
-			status = "FAILED"
-			msg := err.Error()
-			errMsg = &msg
-			s.logger.Error("smtp send failed", "template", key, "recipient", recipientEmail, "error", err)
-		} else {
-			status = "SENT"
-			now := time.Now().UTC()
-			sentAt = &now
+		var notifID uuid.UUID
+		err := s.pool.QueryRow(ctx, `
+			INSERT INTO notifications (
+				recipient_email, recipient_name, template_key, subject, body_text,
+				provider, delivery_status, metadata
+			) VALUES ($1, $2, $3, $4, $5, 'smtp', 'QUEUED', $6)
+			RETURNING id
+		`, cleanEmail, recipientName, string(key), subject, textBody, metaBytes).Scan(&notifID)
+		if err != nil {
+			s.logger.Error("failed to persist queued notification", "error", err)
 		}
-	} else {
-		// Never claim an email was sent when it was only logged locally.
-		s.logger.Info("dev_email_logged_only",
-			"template", key,
-			"recipient", recipientEmail,
-			"subject", subject,
-			"delivery_status", "LOGGED_DEV",
-		)
+
+		isHigh := key == TplOTPVerification
+		job := emailJob{
+			notificationID: notifID,
+			recipient:      cleanEmail,
+			subject:        subject,
+			body:           textBody,
+			key:            key,
+			isHighPriority: isHigh,
+		}
+
+		if isHigh {
+			select {
+			case s.highPriorityCh <- job:
+				return SendResult{Provider: "smtp", DeliveryStatus: "QUEUED"}
+			default:
+				// Fallback to immediate goroutine if high-priority buffer is full so OTP is never delayed.
+				go s.deliverSMTPJob(job, true)
+				return SendResult{Provider: "smtp", DeliveryStatus: "QUEUED"}
+			}
+		}
+
+		select {
+		case s.stdPriorityCh <- job:
+			return SendResult{Provider: "smtp", DeliveryStatus: "QUEUED"}
+		default:
+			go s.deliverSMTPJob(job, false)
+			return SendResult{Provider: "smtp", DeliveryStatus: "QUEUED"}
+		}
 	}
 
+	// Console dev mode: never claim an email was sent when it was only logged locally.
+	s.logger.Info("dev_email_logged_only",
+		"template", key,
+		"recipient", cleanEmail,
+		"subject", subject,
+		"delivery_status", "LOGGED_DEV",
+	)
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO notifications (
 			recipient_email, recipient_name, template_key, subject, body_text,
-			provider, delivery_status, error_message, metadata, sent_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-	`, strings.ToLower(strings.TrimSpace(recipientEmail)), recipientName, string(key), subject, textBody,
-		provider, status, errMsg, metaBytes, sentAt)
+			provider, delivery_status, metadata
+		) VALUES ($1, $2, $3, $4, $5, 'console', 'LOGGED_DEV', $6)
+	`, cleanEmail, recipientName, string(key), subject, textBody, metaBytes)
 	if err != nil {
 		s.logger.Error("failed to persist notification log", "error", err)
 	}
 
 	return SendResult{
-		Provider:       provider,
-		DeliveryStatus: status,
+		Provider:       "console",
+		DeliveryStatus: "LOGGED_DEV",
 	}
 }
 
-func (s *Service) sendSMTP(to, subject, body string) error {
+func (s *Service) sendSMTPWithTimeout(to, subject, body string, timeout time.Duration) error {
 	addr := fmt.Sprintf("%s:%d", s.cfg.SMTPHost, s.cfg.SMTPPort)
-	var auth smtp.Auth
+	conn, err := net.DialTimeout("tcp", addr, timeout)
+	if err != nil {
+		return fmt.Errorf("smtp dial: %w", err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+
+	client, err := smtp.NewClient(conn, s.cfg.SMTPHost)
+	if err != nil {
+		_ = conn.Close()
+		return fmt.Errorf("smtp client: %w", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	if ok, _ := client.Extension("STARTTLS"); ok {
+		tlsCfg := &tls.Config{ServerName: s.cfg.SMTPHost, MinVersion: tls.VersionTLS12}
+		if err := client.StartTLS(tlsCfg); err != nil {
+			return fmt.Errorf("smtp starttls: %w", err)
+		}
+	}
+
 	if s.cfg.SMTPUsername != "" {
-		auth = smtp.PlainAuth("", s.cfg.SMTPUsername, s.cfg.SMTPPassword, s.cfg.SMTPHost)
+		auth := smtp.PlainAuth("", s.cfg.SMTPUsername, s.cfg.SMTPPassword, s.cfg.SMTPHost)
+		if err := client.Auth(auth); err != nil {
+			return fmt.Errorf("smtp auth: %w", err)
+		}
+	}
+
+	if err := client.Mail(s.cfg.SMTPFromEmail); err != nil {
+		return fmt.Errorf("smtp mail from: %w", err)
+	}
+	if err := client.Rcpt(to); err != nil {
+		return fmt.Errorf("smtp rcpt to: %w", err)
+	}
+
+	w, err := client.Data()
+	if err != nil {
+		return fmt.Errorf("smtp data: %w", err)
 	}
 	msg := fmt.Sprintf("From: %s <%s>\r\nTo: %s\r\nSubject: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=\"utf-8\"\r\n\r\n%s",
 		s.cfg.SMTPFromName, s.cfg.SMTPFromEmail, to, subject, body)
-	return smtp.SendMail(addr, auth, s.cfg.SMTPFromEmail, []string{to}, []byte(msg))
+	if _, err := w.Write([]byte(msg)); err != nil {
+		_ = w.Close()
+		return fmt.Errorf("smtp write: %w", err)
+	}
+	if err := w.Close(); err != nil {
+		return fmt.Errorf("smtp close data: %w", err)
+	}
+	return client.Quit()
 }
 
 func renderTemplate(key TemplateKey, name string, vars map[string]string) (string, string) {

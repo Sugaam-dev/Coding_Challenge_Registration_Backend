@@ -274,7 +274,7 @@ func (s *PaymentService) VerifyPayment(ctx context.Context, orderID, callerEmail
 		return nil, nil, err
 	}
 
-	pay, reg, err := s.applyPaymentStatusAtomic(ctx, orderID, verRes.TransactionID, verRes.ProviderReference, verRes.Status, verRes.FailureReason, verRes.RawPayload, "user_verify", ip, ua)
+	pay, reg, err := s.applyPaymentStatusAtomic(ctx, orderID, verRes.TransactionID, verRes.ProviderReference, verRes.Status, verRes.FailureReason, verRes.RawPayload, "user_verify", 0, "", ip, ua)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -293,14 +293,14 @@ func (s *PaymentService) HandleWebhook(ctx context.Context, headers map[string]s
 		return nil, ErrWebhookUnauthorized
 	}
 
-	pay, _, err := s.applyPaymentStatusAtomic(ctx, evt.OrderID, evt.TransactionID, evt.ProviderReference, evt.Status, evt.FailureReason, string(rawBody), "webhook", ip, ua)
+	pay, _, err := s.applyPaymentStatusAtomic(ctx, evt.OrderID, evt.TransactionID, evt.ProviderReference, evt.Status, evt.FailureReason, string(rawBody), "webhook", evt.AmountINR, evt.Currency, ip, ua)
 	if err != nil {
 		return nil, err
 	}
 	return pay, nil
 }
 
-func (s *PaymentService) applyPaymentStatusAtomic(ctx context.Context, orderID, txID, providerRef, targetStatus, failureReason, rawPayload, actorSource, ip, ua string) (*models.Payment, *models.Registration, error) {
+func (s *PaymentService) applyPaymentStatusAtomic(ctx context.Context, orderID, txID, providerRef, targetStatus, failureReason, rawPayload, actorSource string, expectedEvtAmount int, expectedEvtCurrency string, ip, ua string) (*models.Payment, *models.Registration, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -332,6 +332,14 @@ func (s *PaymentService) applyPaymentStatusAtomic(ctx context.Context, orderID, 
 		reg, _ := s.regSvc.GetRegistrationByID(ctx, regID)
 		pay, _ := s.GetPaymentByOrderID(ctx, orderID)
 		return pay, reg, nil
+	}
+
+	// Verify webhook amount and currency match the authoritative database order.
+	if expectedEvtAmount > 0 && expectedEvtAmount != expectedAmount {
+		return nil, nil, ErrAmountMismatch
+	}
+	if expectedEvtCurrency != "" && !strings.EqualFold(expectedEvtCurrency, currency) {
+		return nil, nil, ErrAmountMismatch
 	}
 
 	var verifiedAt *time.Time
@@ -481,7 +489,7 @@ func (s *PaymentService) ReconcilePaymentByAdmin(ctx context.Context, orderID, n
 		"evidence":      evidenceNote,
 		"tx_ref":        txRef,
 	})
-	pay, _, err := s.applyPaymentStatusAtomic(ctx, orderID, txRef, txRef, newStatus, evidenceNote, string(payload), "admin", ip, ua)
+	pay, _, err := s.applyPaymentStatusAtomic(ctx, orderID, txRef, txRef, newStatus, evidenceNote, string(payload), "admin", 0, "", ip, ua)
 	if err != nil {
 		return nil, err
 	}

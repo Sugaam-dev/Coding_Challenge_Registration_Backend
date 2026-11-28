@@ -3,6 +3,7 @@ package config
 import (
 	"bufio"
 	"fmt"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -51,6 +52,7 @@ type Config struct {
 	RedisURL           string
 	FrontendURL        string
 	AllowedOrigins     []string
+	TrustedProxies     []*net.IPNet
 
 	JWTAccessSecret    string
 	JWTAccessTTL       time.Duration
@@ -88,47 +90,83 @@ type Config struct {
 func Load() (*Config, error) {
 	loadDotEnv(".env")
 	loadDotEnv("backend/.env")
-	appEnv := strings.ToLower(getEnv("APP_ENV", "development"))
+
+	var missing []string
+	reqStr := func(key string) string {
+		v := strings.TrimSpace(os.Getenv(key))
+		if v == "" {
+			missing = append(missing, key)
+		}
+		return v
+	}
+	reqInt := func(key string) int {
+		v := strings.TrimSpace(os.Getenv(key))
+		if v == "" {
+			missing = append(missing, key)
+			return 0
+		}
+		parsed, err := strconv.Atoi(v)
+		if err != nil {
+			missing = append(missing, key+" (invalid int)")
+			return 0
+		}
+		return parsed
+	}
+	reqBool := func(key string) bool {
+		v := strings.TrimSpace(strings.ToLower(os.Getenv(key)))
+		if v == "" {
+			missing = append(missing, key)
+			return false
+		}
+		return v == "true" || v == "1" || v == "yes"
+	}
+
+	appEnv := strings.ToLower(reqStr("APP_ENV"))
 	isProd := appEnv == "production"
 
 	cfg := &Config{
-		AppEnv:                appEnv,
-		Port:                  getEnv("PORT", "8080"),
-		LogLevel:              getEnv("LOG_LEVEL", "info"),
-		DatabaseURL:           getEnv("DATABASE_URL", "postgres://pmrg_user:pmrg_dev_password@localhost:5432/pmrg_challenge?sslmode=disable"),
-		DBMaxOpenConns:        int32(getEnvInt("DB_MAX_OPEN_CONNS", 25)),
-		DBMaxIdleConns:        int32(getEnvInt("DB_MAX_IDLE_CONNS", 10)),
-		DBConnMaxLifetime:     time.Duration(getEnvInt("DB_CONN_MAX_LIFETIME_MINUTES", 15)) * time.Minute,
-		RedisURL:              strings.TrimSpace(os.Getenv("REDIS_URL")),
-		FrontendURL:           getEnv("FRONTEND_URL", "http://localhost:3000"),
-		AllowedOrigins:        splitCSV(getEnv("ALLOWED_ORIGINS", "http://localhost:3000,http://localhost")),
-		JWTAccessSecret:       getEnv("JWT_ACCESS_SECRET", "dev-only-jwt-secret-change-me-in-production-32bytes"),
-		JWTAccessTTL:          time.Duration(getEnvInt("JWT_ACCESS_TTL_MINUTES", 15)) * time.Minute,
-		RefreshTokenTTL:       time.Duration(getEnvInt("REFRESH_TOKEN_TTL_HOURS", 168)) * time.Hour,
-		CookieDomain:          strings.TrimSpace(os.Getenv("COOKIE_DOMAIN")),
-		CookieSecure:          getEnvBool("COOKIE_SECURE", isProd),
-		CookieSameSite:        strings.ToLower(getEnv("COOKIE_SAMESITE", "lax")),
-		CSRFSecret:            getEnv("CSRF_SECRET", "dev-only-csrf-secret-change-me-in-production-32bytes"),
-		PaymentProvider:       strings.ToLower(getEnv("PAYMENT_PROVIDER", "dummy")),
-		EnableDummyPaymentSim: getEnvBool("ENABLE_DUMMY_PAYMENT_SIMULATION", !isProd),
-		CashfreeAppID:         strings.TrimSpace(os.Getenv("CASHFREE_APP_ID")),
-		CashfreeSecretKey:     strings.TrimSpace(os.Getenv("CASHFREE_SECRET_KEY")),
-		CashfreeWebhookSecret: strings.TrimSpace(os.Getenv("CASHFREE_WEBHOOK_SECRET")),
-		CashfreeEnv:           strings.ToLower(getEnv("CASHFREE_ENV", "sandbox")),
-		EmailProvider:         strings.ToLower(getEnv("EMAIL_PROVIDER", "console")),
-		SMTPHost:              strings.TrimSpace(os.Getenv("SMTP_HOST")),
-		SMTPPort:              getEnvInt("SMTP_PORT", 587),
-		SMTPUsername:          strings.TrimSpace(os.Getenv("SMTP_USERNAME")),
-		SMTPPassword:          strings.TrimSpace(os.Getenv("SMTP_PASSWORD")),
-		SMTPFromEmail:         strings.TrimSpace(os.Getenv("SMTP_FROM_EMAIL")),
-		SMTPFromName:          getEnv("SMTP_FROM_NAME", "PMRG Code for Society Challenge"),
+		AppEnv:                 appEnv,
+		Port:                   reqStr("PORT"),
+		LogLevel:               reqStr("LOG_LEVEL"),
+		DatabaseURL:            reqStr("DATABASE_URL"),
+		DBMaxOpenConns:         int32(reqInt("DB_MAX_OPEN_CONNS")),
+		DBMaxIdleConns:         int32(reqInt("DB_MAX_IDLE_CONNS")),
+		DBConnMaxLifetime:      time.Duration(reqInt("DB_CONN_MAX_LIFETIME_MINUTES")) * time.Minute,
+		RedisURL:               strings.TrimSpace(os.Getenv("REDIS_URL")),
+		FrontendURL:            reqStr("FRONTEND_URL"),
+		AllowedOrigins:         splitCSV(reqStr("ALLOWED_ORIGINS")),
+		TrustedProxies:         parseCIDRs(splitCSV(strings.TrimSpace(os.Getenv("TRUSTED_PROXIES")))),
+		JWTAccessSecret:        reqStr("JWT_ACCESS_SECRET"),
+		JWTAccessTTL:           time.Duration(reqInt("JWT_ACCESS_TTL_MINUTES")) * time.Minute,
+		RefreshTokenTTL:        time.Duration(reqInt("REFRESH_TOKEN_TTL_HOURS")) * time.Hour,
+		CookieDomain:           strings.TrimSpace(os.Getenv("COOKIE_DOMAIN")),
+		CookieSecure:           reqBool("COOKIE_SECURE"),
+		CookieSameSite:         strings.ToLower(reqStr("COOKIE_SAMESITE")),
+		CSRFSecret:             reqStr("CSRF_SECRET"),
+		PaymentProvider:        strings.ToLower(reqStr("PAYMENT_PROVIDER")),
+		EnableDummyPaymentSim:  reqBool("ENABLE_DUMMY_PAYMENT_SIMULATION"),
+		CashfreeAppID:          strings.TrimSpace(os.Getenv("CASHFREE_APP_ID")),
+		CashfreeSecretKey:      strings.TrimSpace(os.Getenv("CASHFREE_SECRET_KEY")),
+		CashfreeWebhookSecret:  strings.TrimSpace(os.Getenv("CASHFREE_WEBHOOK_SECRET")),
+		CashfreeEnv:            strings.ToLower(strings.TrimSpace(os.Getenv("CASHFREE_ENV"))),
+		EmailProvider:          strings.ToLower(reqStr("EMAIL_PROVIDER")),
+		SMTPHost:               strings.TrimSpace(os.Getenv("SMTP_HOST")),
+		SMTPPort:               getEnvInt("SMTP_PORT", 0),
+		SMTPUsername:           strings.TrimSpace(os.Getenv("SMTP_USERNAME")),
+		SMTPPassword:           strings.TrimSpace(os.Getenv("SMTP_PASSWORD")),
+		SMTPFromEmail:          strings.TrimSpace(os.Getenv("SMTP_FROM_EMAIL")),
+		SMTPFromName:           strings.TrimSpace(os.Getenv("SMTP_FROM_NAME")),
 		BootstrapAdminEmail:    strings.TrimSpace(os.Getenv("BOOTSTRAP_ADMIN_EMAIL")),
 		BootstrapAdminPassword: strings.TrimSpace(os.Getenv("BOOTSTRAP_ADMIN_PASSWORD")),
-		BootstrapAdminName:     getEnv("BOOTSTRAP_ADMIN_NAME", "Super Admin"),
-		DraftExpiryHours:      getEnvInt("DRAFT_EXPIRY_HOURS", 72),
-		OTPTTLMinutes:         getEnvInt("OTP_TTL_MINUTES", 10),
-		OTPMaxAttempts:        getEnvInt("OTP_MAX_ATTEMPTS", 5),
-		OTPResendCooldownSecs: getEnvInt("OTP_RESEND_COOLDOWN_SECONDS", 60),
+		BootstrapAdminName:     strings.TrimSpace(os.Getenv("BOOTSTRAP_ADMIN_NAME")),
+		DraftExpiryHours:       reqInt("DRAFT_EXPIRY_HOURS"),
+		OTPTTLMinutes:          reqInt("OTP_TTL_MINUTES"),
+		OTPMaxAttempts:         reqInt("OTP_MAX_ATTEMPTS"),
+		OTPResendCooldownSecs:  reqInt("OTP_RESEND_COOLDOWN_SECONDS"),
+	}
+
+	if len(missing) > 0 {
+		return nil, fmt.Errorf("missing or invalid required environment variables: %s", strings.Join(missing, ", "))
 	}
 
 	if isProd {
@@ -193,4 +231,24 @@ func splitCSV(v string) []string {
 		}
 	}
 	return out
+}
+
+func parseCIDRs(entries []string) []*net.IPNet {
+	nets := make([]*net.IPNet, 0, len(entries))
+	for _, entry := range entries {
+		if strings.Contains(entry, "/") {
+			if _, ipNet, err := net.ParseCIDR(entry); err == nil {
+				nets = append(nets, ipNet)
+			}
+			continue
+		}
+		if ip := net.ParseIP(entry); ip != nil {
+			bits := 32
+			if ip.To4() == nil {
+				bits = 128
+			}
+			nets = append(nets, &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)})
+		}
+	}
+	return nets
 }
