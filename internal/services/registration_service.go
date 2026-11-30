@@ -133,18 +133,28 @@ func expectedTeamSize(regType string) (int, bool) {
 }
 
 func (s *RegistrationService) ValidateRegistrationInput(in *SubmitRegistrationInput, leaderEmail string) map[string]string {
+	return s.ValidateRegistrationInputWithEvent(in, leaderEmail, nil)
+}
+
+func (s *RegistrationService) ValidateRegistrationInputWithEvent(in *SubmitRegistrationInput, leaderEmail string, ev *models.Event) map[string]string {
 	errs := make(map[string]string)
 
-	expectedSize, ok := expectedTeamSize(in.RegistrationType)
+	var expectedSize int
+	var ok bool
+	if ev != nil {
+		expectedSize, _, ok = ResolveRegistrationTier(ev, in.RegistrationType)
+	} else {
+		expectedSize, ok = expectedTeamSize(in.RegistrationType)
+	}
 	if !ok {
-		errs["registration_type"] = "Registration type must be solo, team_2, or team_4."
+		errs["registration_type"] = "Selected registration tier is invalid or inactive."
 		return errs
 	}
 	if strings.TrimSpace(in.ChallengeSlug) == "" {
 		errs["challenge_slug"] = "Please select one challenge."
 	}
 
-	if in.RegistrationType != "solo" && strings.TrimSpace(in.TeamInfo.TeamName) == "" {
+	if expectedSize > 1 && strings.TrimSpace(in.TeamInfo.TeamName) == "" {
 		errs["team_info.team_name"] = "Team name is required for team registrations."
 	}
 
@@ -378,10 +388,6 @@ func (s *RegistrationService) CreateOrUpdatePendingRegistration(ctx context.Cont
 	if err != nil {
 		return nil, err
 	}
-	if fieldErrs := s.ValidateRegistrationInput(&in, normLeaderEmail); len(fieldErrs) > 0 {
-		return nil, &ValidationError{Fields: fieldErrs}
-	}
-
 	ev, err := s.eventSvc.GetPrimaryEvent(ctx)
 	if err != nil {
 		return nil, err
@@ -393,21 +399,19 @@ func (s *RegistrationService) CreateOrUpdatePendingRegistration(ctx context.Cont
 		return nil, ErrRegistrationClosed
 	}
 
+	if fieldErrs := s.ValidateRegistrationInputWithEvent(&in, normLeaderEmail, ev); len(fieldErrs) > 0 {
+		return nil, &ValidationError{Fields: fieldErrs}
+	}
+
 	ch, err := s.eventSvc.GetChallengeBySlug(ctx, strings.TrimSpace(in.ChallengeSlug))
 	if err != nil {
 		return nil, err
 	}
 
-	// Backend determines payable fee; never trust any amount from frontend.
-	teamSize, _ := expectedTeamSize(in.RegistrationType)
-	var totalAmount int
-	switch in.RegistrationType {
-	case "solo":
-		totalAmount = ev.SoloFeeINR
-	case "team_2":
-		totalAmount = ev.Team2FeeINR
-	case "team_4":
-		totalAmount = ev.Team4FeeINR
+	// Backend determines payable fee from active DB tier; never trust any amount from frontend.
+	teamSize, totalAmount, ok := ResolveRegistrationTier(ev, in.RegistrationType)
+	if !ok {
+		return nil, &ValidationError{Fields: map[string]string{"registration_type": "Selected registration tier is invalid or inactive."}}
 	}
 
 	tx, err := s.pool.Begin(ctx)
@@ -716,36 +720,142 @@ func (s *RegistrationService) GetRegistrationByID(ctx context.Context, regID uui
 	return &r, nil
 }
 
-// GetParticipantRegistrations returns all registrations where the authenticated email is the leader or a team member.
+// GetParticipantRegistrations returns all registrations where the authenticated email is the leader or a team member,
+// batch-loading teams, participants, and payments in O(1) queries to prevent N+1 round-trips.
 func (s *RegistrationService) GetParticipantRegistrations(ctx context.Context, email string) ([]models.Registration, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT DISTINCT r.id, r.created_at
+		SELECT r.id, r.registration_code, r.event_id, r.challenge_id,
+		       c.slug, c.title, c.sector,
+		       r.registration_type, r.team_size, r.team_id, COALESCE(r.team_name, ''),
+		       r.team_leader_user_id, r.team_leader_email,
+		       r.total_amount, r.currency, r.registration_status, r.payment_status,
+		       r.consent_accurate, r.consent_rules, r.consent_terms, r.consent_privacy,
+		       COALESCE(r.consent_version, ''), r.consent_accepted_at, r.confirmed_at, r.created_at, r.updated_at
 		FROM registrations r
-		LEFT JOIN participants p ON p.registration_id = r.id
-		WHERE LOWER(r.team_leader_email) = LOWER($1) OR LOWER(p.email) = LOWER($1)
+		JOIN challenges c ON c.id = r.challenge_id
+		WHERE LOWER(r.team_leader_email) = LOWER($1)
+		   OR EXISTS (SELECT 1 FROM participants p WHERE p.registration_id = r.id AND LOWER(p.email) = LOWER($1))
 		ORDER BY r.created_at DESC
 	`, email)
 	if err != nil {
 		return nil, err
 	}
-	var ids []uuid.UUID
-	for rows.Next() {
-		var id uuid.UUID
-		var createdAt time.Time
-		if err := rows.Scan(&id, &createdAt); err == nil {
-			ids = append(ids, id)
-		}
-	}
-	rows.Close()
+	defer rows.Close()
 
-	out := make([]models.Registration, 0, len(ids))
-	for _, id := range ids {
-		reg, err := s.GetRegistrationByID(ctx, id)
-		if err == nil {
-			out = append(out, *reg)
+	regs := make([]models.Registration, 0)
+	regIndex := make(map[uuid.UUID]int)
+	regIDs := make([]uuid.UUID, 0)
+	teamIDs := make([]uuid.UUID, 0)
+	teamToRegIdx := make(map[uuid.UUID][]int)
+
+	for rows.Next() {
+		var r models.Registration
+		if err := rows.Scan(
+			&r.ID, &r.RegistrationCode, &r.EventID, &r.ChallengeID,
+			&r.ChallengeSlug, &r.ChallengeTitle, &r.ChallengeSector,
+			&r.RegistrationType, &r.TeamSize, &r.TeamID, &r.TeamName,
+			&r.TeamLeaderUserID, &r.TeamLeaderEmail,
+			&r.TotalAmount, &r.Currency, &r.RegistrationStatus, &r.PaymentStatus,
+			&r.ConsentAccurate, &r.ConsentRules, &r.ConsentTerms, &r.ConsentPrivacy,
+			&r.ConsentVersion, &r.ConsentAcceptedAt, &r.ConfirmedAt, &r.CreatedAt, &r.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		idx := len(regs)
+		regs = append(regs, r)
+		regIndex[r.ID] = idx
+		regIDs = append(regIDs, r.ID)
+		if r.TeamID != nil {
+			if _, seen := teamToRegIdx[*r.TeamID]; !seen {
+				teamIDs = append(teamIDs, *r.TeamID)
+			}
+			teamToRegIdx[*r.TeamID] = append(teamToRegIdx[*r.TeamID], idx)
 		}
 	}
-	return out, nil
+	if len(regs) == 0 {
+		return regs, nil
+	}
+
+	if len(teamIDs) > 0 {
+		tRows, err := s.pool.Query(ctx, `
+			SELECT id, event_id, name, primary_languages, technical_skills, tech_stack,
+			       COALESCE(github_url, ''), COALESCE(linkedin_url, ''), COALESCE(technical_interests, ''), created_at
+			FROM teams WHERE id = ANY($1::uuid[])
+		`, teamIDs)
+		if err == nil {
+			defer tRows.Close()
+			for tRows.Next() {
+				var t models.Team
+				if err := tRows.Scan(&t.ID, &t.EventID, &t.Name, &t.PrimaryLanguages, &t.TechnicalSkills, &t.TechStack,
+					&t.GitHubURL, &t.LinkedInURL, &t.TechnicalInterests, &t.CreatedAt); err == nil {
+					for _, idx := range teamToRegIdx[t.ID] {
+						tCopy := t
+						regs[idx].Team = &tCopy
+					}
+				}
+			}
+		}
+	}
+
+	pRows, err := s.pool.Query(ctx, `
+		SELECT id, registration_id, user_id, full_name, email, phone, participant_category,
+		       COALESCE(college_name, ''), COALESCE(degree, ''), COALESCE(branch, ''), COALESCE(current_year_of_study, ''), graduation_year,
+		       COALESCE(college_city, ''), COALESCE(college_state, ''),
+		       COALESCE(organisation, ''), COALESCE(designation, ''), experience_years, COALESCE(industry_domain, ''),
+		       COALESCE(current_occupation, ''), primary_skills, COALESCE(technical_background, ''),
+		       COALESCE(portfolio_url, ''), COALESCE(github_url, ''), COALESCE(linkedin_url, ''),
+		       city, state, country, is_team_leader, created_at
+		FROM participants
+		WHERE registration_id = ANY($1::uuid[])
+		ORDER BY is_team_leader DESC, created_at ASC
+	`, regIDs)
+	if err == nil {
+		defer pRows.Close()
+		for pRows.Next() {
+			var p models.Participant
+			var skillsRaw []byte
+			if err := pRows.Scan(
+				&p.ID, &p.RegistrationID, &p.UserID, &p.FullName, &p.Email, &p.Phone, &p.ParticipantCategory,
+				&p.CollegeName, &p.Degree, &p.Branch, &p.CurrentYearOfStudy, &p.GraduationYear,
+				&p.CollegeCity, &p.CollegeState,
+				&p.Organisation, &p.Designation, &p.ExperienceYears, &p.IndustryDomain,
+				&p.CurrentOccupation, &skillsRaw, &p.TechnicalBackground,
+				&p.PortfolioURL, &p.GitHubURL, &p.LinkedInURL,
+				&p.City, &p.State, &p.Country, &p.IsTeamLeader, &p.CreatedAt,
+			); err == nil {
+				_ = json.Unmarshal(skillsRaw, &p.PrimarySkills)
+				if idx, ok := regIndex[p.RegistrationID]; ok {
+					regs[idx].Participants = append(regs[idx].Participants, p)
+				}
+			}
+		}
+	}
+
+	payRows, err := s.pool.Query(ctx, `
+		SELECT id, registration_id, order_id, COALESCE(transaction_id, ''), amount, currency,
+		       provider, payment_status, COALESCE(provider_reference, ''), COALESCE(provider_session_id, ''),
+		       COALESCE(failure_reason, ''), verified_at, created_at, updated_at
+		FROM payments
+		WHERE registration_id = ANY($1::uuid[])
+		ORDER BY created_at DESC
+	`, regIDs)
+	if err == nil {
+		defer payRows.Close()
+		for payRows.Next() {
+			var pay models.Payment
+			if err := payRows.Scan(
+				&pay.ID, &pay.RegistrationID, &pay.OrderID, &pay.TransactionID, &pay.Amount, &pay.Currency,
+				&pay.Provider, &pay.PaymentStatus, &pay.ProviderReference, &pay.ProviderSessionID,
+				&pay.FailureReason, &pay.VerifiedAt, &pay.CreatedAt, &pay.UpdatedAt,
+			); err == nil {
+				if idx, ok := regIndex[pay.RegistrationID]; ok {
+					regs[idx].Payments = append(regs[idx].Payments, pay)
+				}
+			}
+		}
+	}
+
+	return regs, nil
 }
 
 func (s *RegistrationService) IsEmailInRegistration(ctx context.Context, regID uuid.UUID, email string) (bool, bool, error) {

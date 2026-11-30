@@ -66,6 +66,8 @@ type Event struct {
 	SoloFeeINR           int             `json:"solo_fee_inr"`
 	Team2FeeINR          int             `json:"team2_fee_inr"`
 	Team4FeeINR          int             `json:"team4_fee_inr"`
+	RegistrationTiers    json.RawMessage `json:"registration_tiers"`
+	Timeline             json.RawMessage `json:"timeline"`
 	PrizePoolTotalINR    int             `json:"prize_pool_total_inr"`
 	PrizePoolConfirmed   bool            `json:"prize_pool_confirmed"`
 	Prizes               json.RawMessage `json:"prizes"`
@@ -78,6 +80,41 @@ type Event struct {
 	TermsVersion         string          `json:"terms_version"`
 	PrivacyVersion       string          `json:"privacy_version"`
 	UpdatedAt            time.Time       `json:"updated_at"`
+}
+
+type RegistrationTier struct {
+	Code        string `json:"code"`
+	Label       string `json:"label"`
+	TeamSize    int    `json:"team_size"`
+	FeeINR      int    `json:"fee_inr"`
+	Description string `json:"description"`
+	IsActive    bool   `json:"is_active"`
+	SortOrder   int    `json:"sort_order"`
+}
+
+type ContactInquiry struct {
+	ID         uuid.UUID `json:"id"`
+	Name       string    `json:"name"`
+	Email      string    `json:"email"`
+	Subject    string    `json:"subject"`
+	Message    string    `json:"message"`
+	Status     string    `json:"status"`
+	AdminNotes string    `json:"admin_notes,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
+}
+
+type NotificationRecord struct {
+	ID             uuid.UUID  `json:"id"`
+	RecipientEmail string     `json:"recipient_email"`
+	RecipientName  string     `json:"recipient_name"`
+	TemplateKey    string     `json:"template_key"`
+	Subject        string     `json:"subject"`
+	Provider       string     `json:"provider"`
+	DeliveryStatus string     `json:"delivery_status"`
+	ErrorMessage   string     `json:"error_message,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+	SentAt         *time.Time `json:"sent_at,omitempty"`
 }
 
 type Challenge struct {

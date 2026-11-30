@@ -156,6 +156,9 @@ func NewRouter(d Dependencies) http.Handler {
 					readers.Get("/registrations/export", d.Admin.ExportRegistrationsCSV)
 					readers.Get("/registrations/{id}", d.Admin.GetRegistrationDetail)
 					readers.Get("/audit-logs", d.Admin.ListAuditLogs)
+					readers.Get("/inquiries", d.Admin.ListInquiries)
+					readers.Get("/notifications", d.Admin.ListNotifications)
+					readers.Get("/challenges", d.Admin.ListAllChallenges)
 				})
 
 				// Financial records & reconciliation restricted to Super Admin & Finance Manager
@@ -166,12 +169,15 @@ func NewRouter(d Dependencies) http.Handler {
 					fin.Post("/payments/{order_id}/reconcile", d.Admin.ReconcilePayment)
 				})
 
-				// Event configuration & notifications restricted to Super Admin & Event Manager
+				// Event configuration, challenges, inquiries & notifications restricted to Super Admin & Event Manager
 				prot.With(middleware.RequireAdminRole(
 					models.RoleSuperAdmin, models.RoleEventManager,
 				)).Group(func(evt chi.Router) {
 					evt.Put("/event-config", d.Admin.UpdateEventConfig)
+					evt.Post("/challenges", d.Admin.CreateChallenge)
 					evt.Put("/challenges/{slug}", d.Admin.UpdateChallenge)
+					evt.Delete("/challenges/{slug}", d.Admin.DeleteChallenge)
+					evt.Patch("/inquiries/{id}", d.Admin.UpdateInquiry)
 					evt.Post("/notifications/send", d.Admin.SendNotification)
 				})
 			})

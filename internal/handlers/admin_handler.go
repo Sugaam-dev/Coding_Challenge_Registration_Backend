@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 
@@ -189,26 +190,138 @@ func (h *AdminHandler) UpdateEventConfig(w http.ResponseWriter, r *http.Request)
 	httputil.JSON(w, http.StatusOK, map[string]interface{}{"event": updated})
 }
 
-type updateChallengeReq struct {
-	Title            *string `json:"title"`
-	ShortSummary     *string `json:"short_summary"`
-	ProblemStatement *string `json:"problem_statement"`
-	SocialImpact     *string `json:"expected_social_impact"`
+func (h *AdminHandler) ListAllChallenges(w http.ResponseWriter, r *http.Request) {
+	ev, err := h.eventSvc.GetPrimaryEvent(r.Context())
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "EVENT_ERROR", "Event not found.")
+		return
+	}
+	list, err := h.eventSvc.ListAllChallengesAdmin(r.Context(), ev.ID)
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "CHALLENGES_ERROR", "Failed to list challenges.")
+		return
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"challenges": list})
+}
+
+func (h *AdminHandler) CreateChallenge(w http.ResponseWriter, r *http.Request) {
+	claims, _ := middleware.GetClaims(r.Context())
+	ev, err := h.eventSvc.GetPrimaryEvent(r.Context())
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "EVENT_ERROR", "Event not found.")
+		return
+	}
+	var req services.ChallengeUpsertInput
+	if err := httputil.DecodeJSON(r, &req); err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid challenge payload.")
+		return
+	}
+	ch, err := h.eventSvc.CreateChallenge(r.Context(), ev.ID, req)
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "CHALLENGE_CREATE_ERROR", err.Error())
+		return
+	}
+	if claims != nil {
+		aid, _ := uuid.Parse(claims.UserID)
+		h.auditSvc.Log(r.Context(), "admin", &aid, claims.Email, "admin_create_challenge", "challenge", ch.Slug, req, httputil.ClientIP(r), r.UserAgent())
+	}
+	httputil.JSON(w, http.StatusCreated, map[string]interface{}{"challenge": ch})
 }
 
 func (h *AdminHandler) UpdateChallenge(w http.ResponseWriter, r *http.Request) {
+	claims, _ := middleware.GetClaims(r.Context())
 	slug := chi.URLParam(r, "slug")
-	var req updateChallengeReq
+	var req services.ChallengeUpsertInput
 	if err := httputil.DecodeJSON(r, &req); err != nil {
 		httputil.Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid challenge update payload.")
 		return
 	}
-	ch, err := h.eventSvc.UpdateChallenge(r.Context(), slug, req.Title, req.ShortSummary, req.ProblemStatement, req.SocialImpact)
+	ch, err := h.eventSvc.UpdateChallengeFull(r.Context(), slug, req)
 	if err != nil {
 		httputil.Error(w, http.StatusBadRequest, "CHALLENGE_UPDATE_ERROR", err.Error())
 		return
 	}
+	if claims != nil {
+		aid, _ := uuid.Parse(claims.UserID)
+		h.auditSvc.Log(r.Context(), "admin", &aid, claims.Email, "admin_update_challenge", "challenge", slug, req, httputil.ClientIP(r), r.UserAgent())
+	}
 	httputil.JSON(w, http.StatusOK, map[string]interface{}{"challenge": ch})
+}
+
+func (h *AdminHandler) DeleteChallenge(w http.ResponseWriter, r *http.Request) {
+	claims, _ := middleware.GetClaims(r.Context())
+	slug := chi.URLParam(r, "slug")
+	deleted, err := h.eventSvc.DeleteChallenge(r.Context(), slug)
+	if err != nil {
+		if errors.Is(err, services.ErrChallengeNotFound) {
+			httputil.Error(w, http.StatusNotFound, "CHALLENGE_NOT_FOUND", err.Error())
+			return
+		}
+		httputil.Error(w, http.StatusBadRequest, "CHALLENGE_DELETE_ERROR", err.Error())
+		return
+	}
+	if claims != nil {
+		aid, _ := uuid.Parse(claims.UserID)
+		h.auditSvc.Log(r.Context(), "admin", &aid, claims.Email, "admin_delete_challenge", "challenge", slug, map[string]bool{"hard_deleted": deleted}, httputil.ClientIP(r), r.UserAgent())
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{
+		"deleted":     deleted,
+		"deactivated": !deleted,
+	})
+}
+
+func (h *AdminHandler) ListInquiries(w http.ResponseWriter, r *http.Request) {
+	status := r.URL.Query().Get("status")
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	list, err := h.eventSvc.ListContactInquiries(r.Context(), status, limit)
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "INQUIRIES_ERROR", "Failed to fetch contact inquiries.")
+		return
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"inquiries": list})
+}
+
+type updateInquiryReq struct {
+	Status     string `json:"status"`
+	AdminNotes string `json:"admin_notes"`
+}
+
+func (h *AdminHandler) UpdateInquiry(w http.ResponseWriter, r *http.Request) {
+	claims, _ := middleware.GetClaims(r.Context())
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_ID", "Invalid inquiry ID.")
+		return
+	}
+	var req updateInquiryReq
+	if err := httputil.DecodeJSON(r, &req); err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid inquiry update payload.")
+		return
+	}
+	updated, err := h.eventSvc.UpdateContactInquiryStatus(r.Context(), id, req.Status, req.AdminNotes)
+	if err != nil {
+		if errors.Is(err, services.ErrInquiryNotFound) {
+			httputil.Error(w, http.StatusNotFound, "NOT_FOUND", err.Error())
+			return
+		}
+		httputil.Error(w, http.StatusBadRequest, "INQUIRY_UPDATE_ERROR", err.Error())
+		return
+	}
+	if claims != nil {
+		aid, _ := uuid.Parse(claims.UserID)
+		h.auditSvc.Log(r.Context(), "admin", &aid, claims.Email, "admin_update_inquiry", "contact_inquiry", id.String(), req, httputil.ClientIP(r), r.UserAgent())
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"inquiry": updated})
+}
+
+func (h *AdminHandler) ListNotifications(w http.ResponseWriter, r *http.Request) {
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	list, err := h.eventSvc.ListNotificationsAdmin(r.Context(), limit)
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "NOTIFICATIONS_ERROR", "Failed to fetch notifications.")
+		return
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"notifications": list})
 }
 
 func (h *AdminHandler) ListAuditLogs(w http.ResponseWriter, r *http.Request) {
