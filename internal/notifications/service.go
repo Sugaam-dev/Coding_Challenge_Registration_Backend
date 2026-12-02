@@ -1,4 +1,4 @@
-package notifications
+﻿package notifications
 
 import (
 	"context"
@@ -43,7 +43,8 @@ type emailJob struct {
 	notificationID uuid.UUID
 	recipient      string
 	subject        string
-	body           string
+	textBody       string
+	htmlBody       string
 	key            TemplateKey
 	isHighPriority bool
 }
@@ -115,7 +116,7 @@ func (s *Service) deliverSMTPJob(job emailJob, highPriority bool) {
 
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		if err := s.sendSMTPWithTimeout(job.recipient, job.subject, job.body, 5*time.Second); err != nil {
+		if err := s.sendSMTPWithTimeout(job.recipient, job.subject, job.textBody, job.htmlBody, 5*time.Second); err != nil {
 			lastErr = err
 			if attempt < maxAttempts {
 				time.Sleep(250 * time.Millisecond)
@@ -149,7 +150,7 @@ func (s *Service) deliverSMTPJob(job emailJob, highPriority bool) {
 }
 
 func (s *Service) SendTemplate(ctx context.Context, recipientEmail, recipientName string, key TemplateKey, vars map[string]string) SendResult {
-	subject, textBody := renderTemplate(key, recipientName, vars)
+	subject, textBody, htmlBody := renderTemplate(key, recipientName, vars, s.cfg.FrontendURL)
 	metaBytes, _ := json.Marshal(vars)
 	cleanEmail := strings.ToLower(strings.TrimSpace(recipientEmail))
 
@@ -162,11 +163,11 @@ func (s *Service) SendTemplate(ctx context.Context, recipientEmail, recipientNam
 		var notifID uuid.UUID
 		err := s.pool.QueryRow(ctx, `
 			INSERT INTO notifications (
-				recipient_email, recipient_name, template_key, subject, body_text,
+				recipient_email, recipient_name, template_key, subject, body_text, body_html,
 				provider, delivery_status, metadata
-			) VALUES ($1, $2, $3, $4, $5, 'smtp', 'QUEUED', $6)
+			) VALUES ($1, $2, $3, $4, $5, $6, 'smtp', 'QUEUED', $7)
 			RETURNING id
-		`, cleanEmail, recipientName, string(key), subject, textBody, metaBytes).Scan(&notifID)
+		`, cleanEmail, recipientName, string(key), subject, textBody, htmlBody, metaBytes).Scan(&notifID)
 		if err != nil {
 			s.logger.Error("failed to persist queued notification", "error", err)
 		}
@@ -176,7 +177,8 @@ func (s *Service) SendTemplate(ctx context.Context, recipientEmail, recipientNam
 			notificationID: notifID,
 			recipient:      cleanEmail,
 			subject:        subject,
-			body:           textBody,
+			textBody:       textBody,
+			htmlBody:       htmlBody,
 			key:            key,
 			isHighPriority: isHigh,
 		}
@@ -210,10 +212,10 @@ func (s *Service) SendTemplate(ctx context.Context, recipientEmail, recipientNam
 	)
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO notifications (
-			recipient_email, recipient_name, template_key, subject, body_text,
+			recipient_email, recipient_name, template_key, subject, body_text, body_html,
 			provider, delivery_status, metadata
-		) VALUES ($1, $2, $3, $4, $5, 'console', 'LOGGED_DEV', $6)
-	`, cleanEmail, recipientName, string(key), subject, textBody, metaBytes)
+		) VALUES ($1, $2, $3, $4, $5, $6, 'console', 'LOGGED_DEV', $7)
+	`, cleanEmail, recipientName, string(key), subject, textBody, htmlBody, metaBytes)
 	if err != nil {
 		s.logger.Error("failed to persist notification log", "error", err)
 	}
@@ -224,7 +226,7 @@ func (s *Service) SendTemplate(ctx context.Context, recipientEmail, recipientNam
 	}
 }
 
-func (s *Service) sendSMTPWithTimeout(to, subject, body string, timeout time.Duration) error {
+func (s *Service) sendSMTPWithTimeout(to, subject, textBody, htmlBody string, timeout time.Duration) error {
 	addr := fmt.Sprintf("%s:%d", s.cfg.SMTPHost, s.cfg.SMTPPort)
 	conn, err := net.DialTimeout("tcp", addr, timeout)
 	if err != nil {
@@ -264,8 +266,16 @@ func (s *Service) sendSMTPWithTimeout(to, subject, body string, timeout time.Dur
 	if err != nil {
 		return fmt.Errorf("smtp data: %w", err)
 	}
-	msg := fmt.Sprintf("From: %s <%s>\r\nTo: %s\r\nSubject: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=\"utf-8\"\r\n\r\n%s",
-		s.cfg.SMTPFromName, s.cfg.SMTPFromEmail, to, subject, body)
+	boundary := "PMRG-" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	msg := fmt.Sprintf(
+		"From: %s <%s>\r\nTo: %s\r\nSubject: %s\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=%q\r\n\r\n"+
+			"--%s\r\nContent-Type: text/plain; charset=\"utf-8\"\r\n\r\n%s\r\n\r\n"+
+			"--%s\r\nContent-Type: text/html; charset=\"utf-8\"\r\n\r\n%s\r\n\r\n--%s--\r\n",
+		s.cfg.SMTPFromName, s.cfg.SMTPFromEmail, to, subject, boundary,
+		boundary, textBody,
+		boundary, htmlBody,
+		boundary,
+	)
 	if _, err := w.Write([]byte(msg)); err != nil {
 		_ = w.Close()
 		return fmt.Errorf("smtp write: %w", err)
@@ -274,61 +284,4 @@ func (s *Service) sendSMTPWithTimeout(to, subject, body string, timeout time.Dur
 		return fmt.Errorf("smtp close data: %w", err)
 	}
 	return client.Quit()
-}
-
-func renderTemplate(key TemplateKey, name string, vars map[string]string) (string, string) {
-	if name == "" {
-		name = "Participant"
-	}
-	get := func(k, def string) string {
-		if v, ok := vars[k]; ok && v != "" {
-			return v
-		}
-		return def
-	}
-
-	switch key {
-	case TplOTPVerification:
-		otp := get("otp", "******")
-		ttl := get("ttl_minutes", "10")
-		return "Your PMRG Code for Society Challenge Verification Code",
-			fmt.Sprintf("Hello %s,\n\nYour one-time verification code is: %s\n\nThis code expires in %s minutes and can only be used once.\n\nIf you did not request this code, please ignore this message.\n\n— PMRG Solutions", name, otp, ttl)
-	case TplRegistrationStarted:
-		return "Draft Saved — PMRG Code for Society Challenge",
-			fmt.Sprintf("Hello %s,\n\nYour registration draft for PMRG Code for Society Challenge has been saved. You can sign in with your email at any time before draft expiry to resume and complete your registration.\n\n— PMRG Solutions", name)
-	case TplPaymentSuccessful:
-		return "Payment Verified — PMRG Code for Society Challenge",
-			fmt.Sprintf("Hello %s,\n\nYour payment of ₹%s (Order: %s, Ref: %s) has been verified.\n\n— PMRG Solutions", name, get("amount", ""), get("order_id", ""), get("transaction_id", ""))
-	case TplRegistrationConfirmed:
-		return fmt.Sprintf("Registration Confirmed (%s) — PMRG Code for Society Challenge", get("registration_code", "")),
-			fmt.Sprintf("Hello %s,\n\nYour registration for PMRG Code for Society Challenge is confirmed!\n\nRegistration ID: %s\nChallenge: %s\nRegistration Type: %s\nAmount Paid: ₹%s\n\nSign in to your Participant Dashboard to download your confirmation PDF and view updates.\n\n— PMRG Solutions",
-				name, get("registration_code", ""), get("challenge_title", ""), get("registration_type", ""), get("amount", ""))
-	case TplPaymentFailed:
-		return "Payment Failed — PMRG Code for Society Challenge",
-			fmt.Sprintf("Hello %s,\n\nYour payment attempt (Order: %s) did not succeed. Your registration draft is preserved and you can safely retry payment from your dashboard or registration flow.\n\n— PMRG Solutions", name, get("order_id", ""))
-	case TplPaymentPending:
-		return "Payment Pending Reconciliation — PMRG Code for Society Challenge",
-			fmt.Sprintf("Hello %s,\n\nYour payment (Order: %s) is currently pending confirmation. Please check status before initiating another payment attempt.\n\n— PMRG Solutions", name, get("order_id", ""))
-	case TplPaymentRetry:
-		return "Payment Retry Initiated — PMRG Code for Society Challenge",
-			fmt.Sprintf("Hello %s,\n\nA new payment attempt (Order: %s) has been initiated for your registration.\n\n— PMRG Solutions", name, get("order_id", ""))
-	case TplRegistrationReminder:
-		return "Complete Your PMRG Code for Society Challenge Registration",
-			fmt.Sprintf("Hello %s,\n\nYou have an incomplete registration draft for PMRG Code for Society Challenge. Resume before your draft expires.\n\n— PMRG Solutions", name)
-	case TplEventAnnouncement:
-		return fmt.Sprintf("Event Announcement: %s", get("title", "PMRG Code for Society Challenge")),
-			fmt.Sprintf("Hello %s,\n\n%s\n\n— PMRG Solutions", name, get("message", ""))
-	case TplRound1Reminder:
-		return "Round 1 Proposal Reminder — PMRG Code for Society Challenge",
-			fmt.Sprintf("Hello %s,\n\nThis is a reminder regarding your Round 1 one-page problem pitch deliverable.\n\n— PMRG Solutions", name)
-	case TplShortlistingAnnouncement:
-		return "Shortlisting Update — PMRG Code for Society Challenge",
-			fmt.Sprintf("Hello %s,\n\n%s\n\n— PMRG Solutions", name, get("message", "Check your Participant Dashboard for Round 2 shortlisting status."))
-	case TplFinaleInvitation:
-		return "Finale & Awards Invitation — PMRG Code for Society Challenge",
-			fmt.Sprintf("Hello %s,\n\nCongratulations on advancing! Please view your Participant Dashboard for Round 3 Finale details.\n\n— PMRG Solutions", name)
-	default:
-		return "PMRG Code for Society Challenge Notification",
-			fmt.Sprintf("Hello %s,\n\n%s\n\n— PMRG Solutions", name, get("message", ""))
-	}
 }
