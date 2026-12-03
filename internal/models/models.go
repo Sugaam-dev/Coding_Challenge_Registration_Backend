@@ -94,6 +94,20 @@ type RegistrationTier struct {
 	SortOrder       int    `json:"sort_order"`
 }
 
+type EventPrize struct {
+	Rank      int    `json:"rank"`
+	Title     string `json:"title"`
+	AmountINR int    `json:"amount_inr"`
+	Status    string `json:"status"`
+}
+
+type TimelineStage struct {
+	Stage       string `json:"stage"`
+	Title       string `json:"title"`
+	Window      string `json:"window"`
+	Description string `json:"description"`
+}
+
 type ChallengeCategory struct {
 	ID          uuid.UUID `json:"id"`
 	EventID     uuid.UUID `json:"event_id"`

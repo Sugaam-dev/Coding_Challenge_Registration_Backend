@@ -112,6 +112,10 @@ func (s *AuthService) BootstrapAdmin(ctx context.Context) error {
 }
 
 func (s *AuthService) SendParticipantOTP(ctx context.Context, rawEmail, fullName, ip string) (*SendOTPResult, error) {
+	return s.sendParticipantOTPInternal(ctx, rawEmail, fullName, ip, nil)
+}
+
+func (s *AuthService) sendParticipantOTPInternal(ctx context.Context, rawEmail, fullName, ip string, pending *pendingRegistration) (*SendOTPResult, error) {
 	email, err := NormalizeEmail(rawEmail)
 	if err != nil {
 		return nil, err
@@ -136,6 +140,33 @@ func (s *AuthService) SendParticipantOTP(ctx context.Context, rawEmail, fullName
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// Preserve any pending password registration across Resend OTP if pending == nil.
+	var pendHash, pendName, pendPhone *string
+	if pending != nil {
+		if pending.PasswordHash != "" {
+			h := pending.PasswordHash
+			pendHash = &h
+		}
+		if pending.FullName != "" {
+			n := pending.FullName
+			pendName = &n
+		}
+		if pending.Phone != "" {
+			p := pending.Phone
+			pendPhone = &p
+		}
+	} else {
+		var prevHash, prevName, prevPhone *string
+		if errPrev := tx.QueryRow(ctx, `
+			SELECT pending_password_hash, pending_full_name, pending_phone
+			FROM otp_verifications
+			WHERE LOWER(email) = $1 AND purpose = 'participant_login' AND consumed_at IS NULL
+			ORDER BY created_at DESC LIMIT 1
+		`, email).Scan(&prevHash, &prevName, &prevPhone); errPrev == nil {
+			pendHash, pendName, pendPhone = prevHash, prevName, prevPhone
+		}
+	}
+
 	// Invalidate previous unconsumed OTPs for this email & purpose so only latest is active.
 	_, err = tx.Exec(ctx, `
 		UPDATE otp_verifications
@@ -147,9 +178,9 @@ func (s *AuthService) SendParticipantOTP(ctx context.Context, rawEmail, fullName
 	}
 
 	_, err = tx.Exec(ctx, `
-		INSERT INTO otp_verifications (email, purpose, otp_hash, max_attempts, expires_at, ip_address)
-		VALUES ($1, 'participant_login', $2, $3, $4, $5)
-	`, email, otpHash, s.cfg.OTPMaxAttempts, expiresAt, ip)
+		INSERT INTO otp_verifications (email, purpose, otp_hash, max_attempts, expires_at, ip_address, pending_password_hash, pending_full_name, pending_phone)
+		VALUES ($1, 'participant_login', $2, $3, $4, $5, $6, $7, $8)
+	`, email, otpHash, s.cfg.OTPMaxAttempts, expiresAt, ip, pendHash, pendName, pendPhone)
 	if err != nil {
 		return nil, err
 	}
@@ -183,9 +214,11 @@ func (s *AuthService) SendParticipantOTP(ctx context.Context, rawEmail, fullName
 		DeliveryStatus: sendRes.DeliveryStatus,
 		CooldownSecs:   s.cfg.OTPResendCooldownSecs,
 	}
-	if s.cfg.AppEnv == "development" && s.cfg.EmailProvider == "console" {
-		s.logger.Info("development_otp_generated", "email", email, "otp", otp)
-		res.DevOTP = otp
+	if s.cfg.EmailProvider == "console" {
+		s.logger.Info("console_otp_generated", "email", email, "otp", otp)
+		if s.cfg.AppEnv == "development" {
+			res.DevOTP = otp
+		}
 	}
 	return res, nil
 }
@@ -210,14 +243,15 @@ func (s *AuthService) VerifyParticipantOTP(ctx context.Context, rawEmail, otpCod
 	var expectedHash string
 	var attempts, maxAttempts int
 	var expiresAt time.Time
+	var dbPendHash, dbPendName, dbPendPhone *string
 	err = tx.QueryRow(ctx, `
-		SELECT id, otp_hash, attempts, max_attempts, expires_at
+		SELECT id, otp_hash, attempts, max_attempts, expires_at, pending_password_hash, pending_full_name, pending_phone
 		FROM otp_verifications
 		WHERE LOWER(email) = $1 AND purpose = 'participant_login' AND consumed_at IS NULL
 		ORDER BY created_at DESC
 		LIMIT 1
 		FOR UPDATE
-	`, email).Scan(&otpID, &expectedHash, &attempts, &maxAttempts, &expiresAt)
+	`, email).Scan(&otpID, &expectedHash, &attempts, &maxAttempts, &expiresAt, &dbPendHash, &dbPendName, &dbPendPhone)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, nil, ErrOTPInvalid
@@ -258,15 +292,26 @@ func (s *AuthService) VerifyParticipantOTP(ctx context.Context, rawEmail, otpCod
 	var pendingPasswordHash string
 	effName := strings.TrimSpace(fullName)
 	effPhone := strings.TrimSpace(phone)
-	if rawPending, ok, cacheErr := s.cache.Get(ctx, "pending_reg:"+email); cacheErr == nil && ok && rawPending != "" {
-		var pending pendingRegistration
-		if jsonErr := json.Unmarshal([]byte(rawPending), &pending); jsonErr == nil {
-			pendingPasswordHash = pending.PasswordHash
-			if effName == "" {
-				effName = pending.FullName
-			}
-			if effPhone == "" {
-				effPhone = pending.Phone
+	if dbPendHash != nil && *dbPendHash != "" {
+		pendingPasswordHash = *dbPendHash
+	}
+	if effName == "" && dbPendName != nil {
+		effName = *dbPendName
+	}
+	if effPhone == "" && dbPendPhone != nil {
+		effPhone = *dbPendPhone
+	}
+	if pendingPasswordHash == "" {
+		if rawPending, ok, cacheErr := s.cache.Get(ctx, "pending_reg:"+email); cacheErr == nil && ok && rawPending != "" {
+			var pending pendingRegistration
+			if jsonErr := json.Unmarshal([]byte(rawPending), &pending); jsonErr == nil {
+				pendingPasswordHash = pending.PasswordHash
+				if effName == "" {
+					effName = pending.FullName
+				}
+				if effPhone == "" {
+					effPhone = pending.Phone
+				}
 			}
 		}
 	}
@@ -350,24 +395,20 @@ func (s *AuthService) RegisterParticipantWithPassword(ctx context.Context, rawEm
 	if err != nil {
 		return nil, err
 	}
-	pendingBytes, err := json.Marshal(pendingRegistration{
+	pendingObj := pendingRegistration{
 		PasswordHash: pwHash,
-		FullName:     strings.TrimSpace(fullName),
-		Phone:        strings.TrimSpace(phone),
-	})
-	if err != nil {
-		return nil, err
+		FullName:     trimmedName,
+		Phone:        trimmedPhone,
+	}
+	if pendingBytes, mErr := json.Marshal(pendingObj); mErr == nil {
+		ttl := time.Duration(s.cfg.OTPTTLMinutes) * time.Minute
+		if ttl <= 0 {
+			ttl = 10 * time.Minute
+		}
+		_ = s.cache.Set(ctx, "pending_reg:"+email, string(pendingBytes), ttl)
 	}
 
-	ttl := time.Duration(s.cfg.OTPTTLMinutes) * time.Minute
-	if ttl <= 0 {
-		ttl = 10 * time.Minute
-	}
-	if err := s.cache.Set(ctx, "pending_reg:"+email, string(pendingBytes), ttl); err != nil {
-		return nil, err
-	}
-
-	return s.SendParticipantOTP(ctx, email, fullName, ip)
+	return s.sendParticipantOTPInternal(ctx, email, trimmedName, ip, &pendingObj)
 }
 
 // LoginParticipantWithPassword authenticates a participant using email and password.

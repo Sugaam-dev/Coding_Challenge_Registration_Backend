@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/pmrg/code-for-society/backend/internal/httputil"
 	"github.com/pmrg/code-for-society/backend/internal/middleware"
+	"github.com/pmrg/code-for-society/backend/internal/models"
 	"github.com/pmrg/code-for-society/backend/internal/notifications"
 	"github.com/pmrg/code-for-society/backend/internal/services"
 )
@@ -194,6 +195,86 @@ func (h *AdminHandler) UpdateEventConfig(w http.ResponseWriter, r *http.Request)
 	if claims != nil {
 		aid, _ := uuid.Parse(claims.UserID)
 		h.auditSvc.Log(r.Context(), "admin", &aid, claims.Email, "admin_update_event_config", "event", ev.ID.String(), req, httputil.ClientIP(r), r.UserAgent())
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"event": updated})
+}
+
+func (h *AdminHandler) UpdateEventTiers(w http.ResponseWriter, r *http.Request) {
+	claims, _ := middleware.GetClaims(r.Context())
+	ev, err := h.eventSvc.GetPrimaryEvent(r.Context())
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "EVENT_ERROR", "Event not found.")
+		return
+	}
+	var req struct {
+		RegistrationTiers []models.RegistrationTier `json:"registration_tiers"`
+	}
+	if err := httputil.DecodeJSON(r, &req); err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid tiers payload.")
+		return
+	}
+	updated, err := h.eventSvc.UpdateEventTiers(r.Context(), ev.ID, req.RegistrationTiers)
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "TIERS_UPDATE_ERROR", err.Error())
+		return
+	}
+	if claims != nil {
+		aid, _ := uuid.Parse(claims.UserID)
+		h.auditSvc.Log(r.Context(), "admin", &aid, claims.Email, "admin_update_event_tiers", "event", ev.ID.String(), req, httputil.ClientIP(r), r.UserAgent())
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"event": updated})
+}
+
+func (h *AdminHandler) UpdateEventPrizes(w http.ResponseWriter, r *http.Request) {
+	claims, _ := middleware.GetClaims(r.Context())
+	ev, err := h.eventSvc.GetPrimaryEvent(r.Context())
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "EVENT_ERROR", "Event not found.")
+		return
+	}
+	var req struct {
+		Prizes             []models.EventPrize `json:"prizes"`
+		PrizePoolTotalINR  *int                `json:"prize_pool_total_inr"`
+		PrizePoolConfirmed *bool               `json:"prize_pool_confirmed"`
+	}
+	if err := httputil.DecodeJSON(r, &req); err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid prizes payload.")
+		return
+	}
+	updated, err := h.eventSvc.UpdateEventPrizes(r.Context(), ev.ID, req.Prizes, req.PrizePoolTotalINR, req.PrizePoolConfirmed)
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "PRIZES_UPDATE_ERROR", err.Error())
+		return
+	}
+	if claims != nil {
+		aid, _ := uuid.Parse(claims.UserID)
+		h.auditSvc.Log(r.Context(), "admin", &aid, claims.Email, "admin_update_event_prizes", "event", ev.ID.String(), req, httputil.ClientIP(r), r.UserAgent())
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"event": updated})
+}
+
+func (h *AdminHandler) UpdateEventTimeline(w http.ResponseWriter, r *http.Request) {
+	claims, _ := middleware.GetClaims(r.Context())
+	ev, err := h.eventSvc.GetPrimaryEvent(r.Context())
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "EVENT_ERROR", "Event not found.")
+		return
+	}
+	var req struct {
+		Timeline []models.TimelineStage `json:"timeline"`
+	}
+	if err := httputil.DecodeJSON(r, &req); err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid timeline payload.")
+		return
+	}
+	updated, err := h.eventSvc.UpdateEventTimeline(r.Context(), ev.ID, req.Timeline)
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "TIMELINE_UPDATE_ERROR", err.Error())
+		return
+	}
+	if claims != nil {
+		aid, _ := uuid.Parse(claims.UserID)
+		h.auditSvc.Log(r.Context(), "admin", &aid, claims.Email, "admin_update_event_timeline", "event", ev.ID.String(), req, httputil.ClientIP(r), r.UserAgent())
 	}
 	httputil.JSON(w, http.StatusOK, map[string]interface{}{"event": updated})
 }

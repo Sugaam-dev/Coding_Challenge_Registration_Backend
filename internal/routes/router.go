@@ -175,11 +175,20 @@ func NewRouter(d Dependencies) http.Handler {
 					fin.Post("/payments/{order_id}/reconcile", d.Admin.ReconcilePayment)
 				})
 
-				// Event configuration, challenges, categories, submissions, inquiries & notifications restricted to Super Admin & Event Manager
+				// Dedicated Pricing Tiers & Prizes endpoints (Super Admin, Event Manager, Finance Manager)
+				prot.With(middleware.RequireAdminRole(
+					models.RoleSuperAdmin, models.RoleEventManager, models.RoleFinanceManager,
+				)).Group(func(pricing chi.Router) {
+					pricing.Put("/event-tiers", d.Admin.UpdateEventTiers)
+					pricing.Put("/event-prizes", d.Admin.UpdateEventPrizes)
+				})
+
+				// Event configuration, timeline, challenges, categories, submissions, inquiries & notifications restricted to Super Admin & Event Manager
 				prot.With(middleware.RequireAdminRole(
 					models.RoleSuperAdmin, models.RoleEventManager,
 				)).Group(func(evt chi.Router) {
 					evt.Put("/event-config", d.Admin.UpdateEventConfig)
+					evt.Put("/event-timeline", d.Admin.UpdateEventTimeline)
 					evt.Post("/challenge-categories", d.Admin.CreateCategory)
 					evt.Put("/challenge-categories/{slug}", d.Admin.UpdateCategory)
 					evt.Delete("/challenge-categories/{slug}", d.Admin.DeleteCategory)

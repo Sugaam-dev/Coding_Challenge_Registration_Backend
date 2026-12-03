@@ -341,6 +341,128 @@ func (s *EventService) UpdateEventConfig(ctx context.Context, eventID uuid.UUID,
 	return s.GetPrimaryEvent(ctx)
 }
 
+// UpdateEventTiers updates only registration tiers & split-fee pricing for an event.
+func (s *EventService) UpdateEventTiers(ctx context.Context, eventID uuid.UUID, tiers []models.RegistrationTier) (*models.Event, error) {
+	if len(tiers) == 0 {
+		return nil, errors.New("at least one registration tier is required")
+	}
+	seen := make(map[string]struct{}, len(tiers))
+	var soloFee, team2Fee, team4Fee *int
+	for i := range tiers {
+		tiers[i].Code = strings.ToLower(strings.TrimSpace(tiers[i].Code))
+		tiers[i].Label = strings.TrimSpace(tiers[i].Label)
+		if tiers[i].Code == "" || tiers[i].Label == "" {
+			return nil, errors.New("each registration tier requires code and label")
+		}
+		if _, dup := seen[tiers[i].Code]; dup {
+			return nil, errors.New("duplicate tier code: " + tiers[i].Code)
+		}
+		seen[tiers[i].Code] = struct{}{}
+		if tiers[i].TeamSize <= 0 {
+			return nil, errors.New("tier team_size must be at least 1")
+		}
+		if tiers[i].InitialFeeINR < 0 || tiers[i].SelectionFeeINR < 0 || tiers[i].FeeINR < 0 {
+			return nil, errors.New("tier fees cannot be negative")
+		}
+		if tiers[i].InitialFeeINR > 0 || tiers[i].SelectionFeeINR > 0 {
+			tiers[i].FeeINR = tiers[i].InitialFeeINR + tiers[i].SelectionFeeINR
+		} else if tiers[i].FeeINR > 0 {
+			tiers[i].InitialFeeINR = tiers[i].FeeINR
+		}
+		fee := tiers[i].FeeINR
+		switch tiers[i].Code {
+		case "solo":
+			soloFee = &fee
+		case "team_2":
+			team2Fee = &fee
+		case "team_4":
+			team4Fee = &fee
+		}
+	}
+	raw, err := json.Marshal(tiers)
+	if err != nil {
+		return nil, err
+	}
+	_, err = s.pool.Exec(ctx, `
+		UPDATE events SET
+			registration_tiers_json = $2,
+			solo_fee_inr = COALESCE($3, solo_fee_inr),
+			team2_fee_inr = COALESCE($4, team2_fee_inr),
+			team4_fee_inr = COALESCE($5, team4_fee_inr),
+			updated_at = NOW()
+		WHERE id = $1
+	`, eventID, raw, soloFee, team2Fee, team4Fee)
+	if err != nil {
+		return nil, err
+	}
+	s.invalidateEventCache(ctx, eventID)
+	return s.GetPrimaryEvent(ctx)
+}
+
+// UpdateEventPrizes updates only prizes and prize pool totals for an event.
+func (s *EventService) UpdateEventPrizes(ctx context.Context, eventID uuid.UUID, prizes []models.EventPrize, totalINR *int, confirmed *bool) (*models.Event, error) {
+	sum := 0
+	for i := range prizes {
+		prizes[i].Title = strings.TrimSpace(prizes[i].Title)
+		if prizes[i].Title == "" {
+			return nil, errors.New("each prize requires a title")
+		}
+		if prizes[i].AmountINR < 0 {
+			return nil, errors.New("prize amount cannot be negative")
+		}
+		sum += prizes[i].AmountINR
+	}
+	if totalINR != nil && *totalINR < 0 {
+		return nil, errors.New("prize_pool_total_inr cannot be negative")
+	}
+	if totalINR == nil && len(prizes) > 0 {
+		totalINR = &sum
+	}
+	raw, err := json.Marshal(prizes)
+	if err != nil {
+		return nil, err
+	}
+	_, err = s.pool.Exec(ctx, `
+		UPDATE events SET
+			prizes_json = $2,
+			prize_pool_total_inr = COALESCE($3, prize_pool_total_inr),
+			prize_pool_confirmed = COALESCE($4, prize_pool_confirmed),
+			updated_at = NOW()
+		WHERE id = $1
+	`, eventID, raw, totalINR, confirmed)
+	if err != nil {
+		return nil, err
+	}
+	s.invalidateEventCache(ctx, eventID)
+	return s.GetPrimaryEvent(ctx)
+}
+
+// UpdateEventTimeline updates only the round timeline stages for an event.
+func (s *EventService) UpdateEventTimeline(ctx context.Context, eventID uuid.UUID, timeline []models.TimelineStage) (*models.Event, error) {
+	for i := range timeline {
+		timeline[i].Stage = strings.TrimSpace(timeline[i].Stage)
+		timeline[i].Title = strings.TrimSpace(timeline[i].Title)
+		if timeline[i].Stage == "" || timeline[i].Title == "" {
+			return nil, errors.New("each timeline stage requires stage and title")
+		}
+	}
+	raw, err := json.Marshal(timeline)
+	if err != nil {
+		return nil, err
+	}
+	_, err = s.pool.Exec(ctx, `
+		UPDATE events SET
+			timeline_json = $2,
+			updated_at = NOW()
+		WHERE id = $1
+	`, eventID, raw)
+	if err != nil {
+		return nil, err
+	}
+	s.invalidateEventCache(ctx, eventID)
+	return s.GetPrimaryEvent(ctx)
+}
+
 type CategoryUpsertInput struct {
 	Slug        string `json:"slug"`
 	Name        string `json:"name"`
