@@ -12,6 +12,7 @@ import (
 	"github.com/pmrg/code-for-society/backend/internal/config"
 	"github.com/pmrg/code-for-society/backend/internal/database"
 	"github.com/pmrg/code-for-society/backend/internal/handlers"
+	"github.com/pmrg/code-for-society/backend/internal/httputil"
 	"github.com/pmrg/code-for-society/backend/internal/middleware"
 	"github.com/pmrg/code-for-society/backend/internal/notifications"
 	"github.com/pmrg/code-for-society/backend/internal/payments"
@@ -27,6 +28,7 @@ func main() {
 		logger.Error("failed to load configuration", "error", err)
 		os.Exit(1)
 	}
+	httputil.SetTrustedProxies(cfg.TrustedProxies)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -60,11 +62,12 @@ func main() {
 	defer notifSvc.Close()
 	auditSvc := services.NewAuditService(pool, logger)
 	authSvc := services.NewAuthService(pool, cache, cfg, notifSvc, auditSvc, logger)
-	eventSvc := services.NewEventService(pool)
+	eventSvc := services.NewEventService(pool, cache)
 	regSvc := services.NewRegistrationService(pool, cfg, eventSvc, notifSvc, auditSvc, logger)
 	paySvc := services.NewPaymentService(pool, cfg, payProvider, regSvc, notifSvc, auditSvc, logger)
-	analyticsSvc := services.NewAnalyticsService(pool)
+	analyticsSvc := services.NewAnalyticsService(pool, cache)
 	adminSvc := services.NewAdminService(pool, regSvc)
+	subSvc := services.NewSubmissionService(pool, regSvc, notifSvc, auditSvc)
 
 	if err := authSvc.BootstrapAdmin(ctx); err != nil {
 		logger.Error("failed to bootstrap admin", "error", err)
@@ -83,9 +86,9 @@ func main() {
 		AuthService:  authSvc,
 		AuthHandler:  handlers.NewAuthHandler(authSvc, cfg),
 		Public:       handlers.NewPublicHandler(eventSvc),
-		Registration: handlers.NewRegistrationHandler(regSvc, eventSvc),
+		Registration: handlers.NewRegistrationHandler(regSvc, eventSvc, subSvc),
 		Payment:      handlers.NewPaymentHandler(paySvc, regSvc),
-		Admin:        handlers.NewAdminHandler(adminSvc, analyticsSvc, regSvc, paySvc, eventSvc, notifSvc, auditSvc),
+		Admin:        handlers.NewAdminHandler(adminSvc, analyticsSvc, regSvc, paySvc, eventSvc, notifSvc, auditSvc, subSvc),
 		Analytics:    handlers.NewAnalyticsHandler(analyticsSvc),
 		Metrics:      metrics,
 		HealthCheck: func(r *http.Request) error {

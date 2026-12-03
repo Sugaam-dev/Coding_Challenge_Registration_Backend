@@ -66,8 +66,15 @@ func DecodeJSONLenient(r *http.Request, dst interface{}) error {
 	return json.NewDecoder(r.Body).Decode(dst)
 }
 
+var configuredTrustedProxies []*net.IPNet
+
+// SetTrustedProxies configures the trusted proxy CIDRs used by ClientIP across handlers & middleware.
+func SetTrustedProxies(nets []*net.IPNet) {
+	configuredTrustedProxies = nets
+}
+
 func ClientIP(r *http.Request) string {
-	return ClientIPWithTrusted(r, nil)
+	return ClientIPWithTrusted(r, configuredTrustedProxies)
 }
 
 // ClientIPWithTrusted extracts the client IP, honoring X-Forwarded-For / X-Real-IP

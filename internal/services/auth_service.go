@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -24,8 +25,12 @@ var (
 	ErrOTPCooldown        = errors.New("please wait before requesting another verification code")
 	ErrOTPInvalid         = errors.New("invalid or expired verification code")
 	ErrOTPMaxAttempts     = errors.New("maximum verification attempts exceeded; please request a new code")
-	ErrInvalidCredentials = errors.New("invalid email or password")
-	ErrRefreshReuse       = errors.New("refresh token reuse detected; session family revoked")
+	ErrInvalidCredentials     = errors.New("invalid email or password")
+	ErrWeakPassword           = errors.New("password must be between 8 and 128 characters")
+	ErrInvalidPhone           = errors.New("phone number must contain 8 to 15 digits")
+	ErrInvalidFullName        = errors.New("full name must be between 2 and 150 characters")
+	ErrEmailAlreadyRegistered = errors.New("an account with this email already exists; please sign in")
+	ErrRefreshReuse           = errors.New("refresh token reuse detected; session family revoked")
 	ErrRefreshInvalid     = errors.New("invalid or expired refresh token")
 	ErrSessionNotFound    = errors.New("session not found")
 	ErrAdminDisabled      = errors.New("admin account is disabled")
@@ -250,18 +255,35 @@ func (s *AuthService) VerifyParticipantOTP(ctx context.Context, rawEmail, otpCod
 		return nil, nil, err
 	}
 
+	var pendingPasswordHash string
+	effName := strings.TrimSpace(fullName)
+	effPhone := strings.TrimSpace(phone)
+	if rawPending, ok, cacheErr := s.cache.Get(ctx, "pending_reg:"+email); cacheErr == nil && ok && rawPending != "" {
+		var pending pendingRegistration
+		if jsonErr := json.Unmarshal([]byte(rawPending), &pending); jsonErr == nil {
+			pendingPasswordHash = pending.PasswordHash
+			if effName == "" {
+				effName = pending.FullName
+			}
+			if effPhone == "" {
+				effPhone = pending.Phone
+			}
+		}
+	}
+
 	var user models.User
 	var dbName, dbPhone *string
 	err = tx.QueryRow(ctx, `
-		INSERT INTO users (email, full_name, phone, email_verified)
-		VALUES ($1, NULLIF($2, ''), NULLIF($3, ''), TRUE)
+		INSERT INTO users (email, full_name, phone, password_hash, email_verified)
+		VALUES ($1, NULLIF($2, ''), NULLIF($3, ''), NULLIF($4, ''), TRUE)
 		ON CONFLICT (email) DO UPDATE SET
 			email_verified = TRUE,
+			password_hash = COALESCE(NULLIF(EXCLUDED.password_hash, ''), users.password_hash),
 			full_name = COALESCE(NULLIF(EXCLUDED.full_name, ''), users.full_name),
 			phone = COALESCE(NULLIF(EXCLUDED.phone, ''), users.phone),
 			updated_at = NOW()
 		RETURNING id, email, full_name, phone, email_verified, created_at, updated_at
-	`, email, strings.TrimSpace(fullName), strings.TrimSpace(phone)).Scan(
+	`, email, effName, effPhone, pendingPasswordHash).Scan(
 		&user.ID, &user.Email, &dbName, &dbPhone, &user.EmailVerified, &user.CreatedAt, &user.UpdatedAt,
 	)
 	if err != nil {
@@ -282,8 +304,124 @@ func (s *AuthService) VerifyParticipantOTP(ctx context.Context, rawEmail, otpCod
 	if err := tx.Commit(ctx); err != nil {
 		return nil, nil, err
 	}
+	if pendingPasswordHash != "" {
+		_ = s.cache.Delete(ctx, "pending_reg:"+email)
+	}
 
 	s.audit.Log(ctx, "user", &user.ID, user.Email, "participant_otp_login", "user_session", tokens.SessionID.String(), map[string]string{"method": "email_otp"}, ip, ua)
+	return &user, tokens, nil
+}
+
+type pendingRegistration struct {
+	PasswordHash string `json:"password_hash"`
+	FullName     string `json:"full_name"`
+	Phone        string `json:"phone"`
+}
+
+// RegisterParticipantWithPassword validates the signup payload, caches the pending Argon2id hash, and sends a verification OTP.
+// The account is only finalized and logged in once VerifyParticipantOTP succeeds.
+func (s *AuthService) RegisterParticipantWithPassword(ctx context.Context, rawEmail, password, fullName, phone, ip string) (*SendOTPResult, error) {
+	email, err := NormalizeEmail(rawEmail)
+	if err != nil {
+		return nil, ErrInvalidEmail
+	}
+	trimmedName := strings.TrimSpace(fullName)
+	if len(trimmedName) < 2 || len(trimmedName) > 150 {
+		return nil, ErrInvalidFullName
+	}
+	trimmedPhone := strings.TrimSpace(phone)
+	if trimmedPhone != "" && !isValidPhone(trimmedPhone) {
+		return nil, ErrInvalidPhone
+	}
+	if len(password) < 8 || len(password) > 128 {
+		return nil, ErrWeakPassword
+	}
+
+	var existingHash *string
+	err = s.pool.QueryRow(ctx, "SELECT password_hash FROM users WHERE LOWER(email) = $1", email).Scan(&existingHash)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return nil, err
+	}
+	if err == nil && existingHash != nil && *existingHash != "" {
+		return nil, ErrEmailAlreadyRegistered
+	}
+
+	pwHash, err := auth.HashPassword(password)
+	if err != nil {
+		return nil, err
+	}
+	pendingBytes, err := json.Marshal(pendingRegistration{
+		PasswordHash: pwHash,
+		FullName:     strings.TrimSpace(fullName),
+		Phone:        strings.TrimSpace(phone),
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	ttl := time.Duration(s.cfg.OTPTTLMinutes) * time.Minute
+	if ttl <= 0 {
+		ttl = 10 * time.Minute
+	}
+	if err := s.cache.Set(ctx, "pending_reg:"+email, string(pendingBytes), ttl); err != nil {
+		return nil, err
+	}
+
+	return s.SendParticipantOTP(ctx, email, fullName, ip)
+}
+
+// LoginParticipantWithPassword authenticates a participant using email and password.
+func (s *AuthService) LoginParticipantWithPassword(ctx context.Context, rawEmail, password, ip, ua string) (*models.User, *AuthTokens, error) {
+	email, err := NormalizeEmail(rawEmail)
+	if err != nil || password == "" {
+		return nil, nil, ErrInvalidCredentials
+	}
+
+	var user models.User
+	var dbName, dbPhone, pwHash *string
+	err = s.pool.QueryRow(ctx, `
+		SELECT id, email, full_name, phone, email_verified, password_hash, created_at, updated_at
+		FROM users
+		WHERE LOWER(email) = $1
+	`, email).Scan(
+		&user.ID, &user.Email, &dbName, &dbPhone, &user.EmailVerified, &pwHash, &user.CreatedAt, &user.UpdatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil, ErrInvalidCredentials
+		}
+		return nil, nil, err
+	}
+	if pwHash == nil || *pwHash == "" {
+		return nil, nil, ErrInvalidCredentials
+	}
+	ok, err := auth.VerifyPassword(password, *pwHash)
+	if err != nil || !ok {
+		s.audit.Log(ctx, "user", &user.ID, user.Email, "participant_login_failed", "user", user.ID.String(), map[string]string{"reason": "bad_password"}, ip, ua)
+		return nil, nil, ErrInvalidCredentials
+	}
+	if dbName != nil {
+		user.FullName = *dbName
+	}
+	if dbPhone != nil {
+		user.Phone = *dbPhone
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	tokens, err := s.createParticipantSessionTx(ctx, tx, user.ID, user.Email, uuid.New(), ip, ua)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, nil, err
+	}
+
+	s.audit.Log(ctx, "user", &user.ID, user.Email, "participant_password_login", "user_session", tokens.SessionID.String(), map[string]string{"method": "email_password"}, ip, ua)
 	return &user, tokens, nil
 }
 

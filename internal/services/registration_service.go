@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/big"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -32,7 +33,39 @@ var (
 	ErrPendingPaymentExists  = errors.New("a pending payment exists; please reconcile status before retrying")
 )
 
-var phoneRegex = regexp.MustCompile(`^\+?[0-9\s\-]{8,16}$`)
+var phoneRegex = regexp.MustCompile(`^\+?[0-9\s\-]{8,18}$`)
+
+// isValidPhone ensures only phone characters (+, digits, spaces, hyphens) AND 8-15 actual digits.
+func isValidPhone(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if !phoneRegex.MatchString(trimmed) {
+		return false
+	}
+	digits := 0
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] >= '0' && trimmed[i] <= '9' {
+			digits++
+		}
+	}
+	return digits >= 8 && digits <= 15
+}
+
+// IsValidHTTPURL validates optional URLs, allowing only http:// or https:// schemes with a host.
+func IsValidHTTPURL(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return true
+	}
+	if len(trimmed) > 500 {
+		return false
+	}
+	parsed, err := url.ParseRequestURI(trimmed)
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	return (scheme == "http" || scheme == "https") && parsed.Host != ""
+}
 
 type ParticipantInput struct {
 	FullName            string   `json:"full_name"`
@@ -156,6 +189,14 @@ func (s *RegistrationService) ValidateRegistrationInputWithEvent(in *SubmitRegis
 
 	if expectedSize > 1 && strings.TrimSpace(in.TeamInfo.TeamName) == "" {
 		errs["team_info.team_name"] = "Team name is required for team registrations."
+	} else if len(strings.TrimSpace(in.TeamInfo.TeamName)) > 150 {
+		errs["team_info.team_name"] = "Team name must be 150 characters or fewer."
+	}
+	if !IsValidHTTPURL(in.TeamInfo.GitHubURL) {
+		errs["team_info.github_url"] = "Team GitHub URL must be a valid http(s) URL."
+	}
+	if !IsValidHTTPURL(in.TeamInfo.LinkedInURL) {
+		errs["team_info.linkedin_url"] = "Team LinkedIn URL must be a valid http(s) URL."
 	}
 
 	if len(in.Participants) != expectedSize {
@@ -171,6 +212,8 @@ func (s *RegistrationService) ValidateRegistrationInputWithEvent(in *SubmitRegis
 		prefix := fmt.Sprintf("participants[%d]", i)
 		if strings.TrimSpace(p.FullName) == "" {
 			errs[prefix+".full_name"] = "Full name is required."
+		} else if len(strings.TrimSpace(p.FullName)) > 150 {
+			errs[prefix+".full_name"] = "Full name must be 150 characters or fewer."
 		}
 		normEmail, err := NormalizeEmail(p.Email)
 		if err != nil {
@@ -188,14 +231,23 @@ func (s *RegistrationService) ValidateRegistrationInputWithEvent(in *SubmitRegis
 			}
 		}
 
-		if !phoneRegex.MatchString(strings.TrimSpace(p.Phone)) {
-			errs[prefix+".phone"] = "Valid mobile number is required."
+		if !isValidPhone(p.Phone) {
+			errs[prefix+".phone"] = "Valid mobile number with 8–15 digits is required."
 		}
-		if strings.TrimSpace(p.City) == "" {
-			errs[prefix+".city"] = "City is required."
+		if strings.TrimSpace(p.City) == "" || len(strings.TrimSpace(p.City)) > 100 {
+			errs[prefix+".city"] = "Valid city (1–100 chars) is required."
 		}
-		if strings.TrimSpace(p.State) == "" {
-			errs[prefix+".state"] = "State is required."
+		if strings.TrimSpace(p.State) == "" || len(strings.TrimSpace(p.State)) > 100 {
+			errs[prefix+".state"] = "Valid state (1–100 chars) is required."
+		}
+		if !IsValidHTTPURL(p.PortfolioURL) {
+			errs[prefix+".portfolio_url"] = "Portfolio URL must be a valid http(s) URL."
+		}
+		if !IsValidHTTPURL(p.GitHubURL) {
+			errs[prefix+".github_url"] = "GitHub URL must be a valid http(s) URL."
+		}
+		if !IsValidHTTPURL(p.LinkedInURL) {
+			errs[prefix+".linkedin_url"] = "LinkedIn URL must be a valid http(s) URL."
 		}
 		if strings.TrimSpace(p.Country) == "" {
 			in.Participants[i].Country = "India"
@@ -247,8 +299,8 @@ func (s *RegistrationService) ValidateRegistrationInputWithEvent(in *SubmitRegis
 			if strings.TrimSpace(p.Designation) == "" {
 				errs[prefix+".designation"] = "Job designation is required."
 			}
-			if p.ExperienceYears == nil || *p.ExperienceYears < 0 {
-				errs[prefix+".experience_years"] = "Years of experience is required."
+			if p.ExperienceYears == nil || *p.ExperienceYears < 0 || *p.ExperienceYears > 60 {
+				errs[prefix+".experience_years"] = "Years of experience must be between 0 and 60."
 			}
 			if strings.TrimSpace(p.IndustryDomain) == "" {
 				errs[prefix+".industry_domain"] = "Industry/Domain is required."
@@ -409,10 +461,11 @@ func (s *RegistrationService) CreateOrUpdatePendingRegistration(ctx context.Cont
 	}
 
 	// Backend determines payable fee from active DB tier; never trust any amount from frontend.
-	teamSize, totalAmount, ok := ResolveRegistrationTier(ev, in.RegistrationType)
+	teamSize, initialFee, selectionFee, ok := ResolveRegistrationTierFees(ev, in.RegistrationType)
 	if !ok {
 		return nil, &ValidationError{Fields: map[string]string{"registration_type": "Selected registration tier is invalid or inactive."}}
 	}
+	totalAmount := initialFee
 
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -506,18 +559,28 @@ func (s *RegistrationService) CreateOrUpdatePendingRegistration(ctx context.Cont
 	now := time.Now().UTC()
 	var regID uuid.UUID
 	var regCode string
+	initRegStatus := "PENDING_PAYMENT"
+	initPayStatus := "CREATED"
+	var confirmedAt *time.Time
+	if initialFee == 0 {
+		initRegStatus = "CONFIRMED"
+		initPayStatus = "SUCCESS"
+		confirmedAt = &now
+	}
 
 	if existingID != uuid.Nil {
 		regID = existingID
 		err = tx.QueryRow(ctx, `
 			UPDATE registrations SET
 				challenge_id = $2, registration_type = $3, team_size = $4, team_id = $5, team_name = $6,
-				total_amount = $7, registration_status = 'PENDING_PAYMENT',
-				consent_accurate = $8, consent_rules = $9, consent_terms = $10, consent_privacy = $11,
-				consent_version = $12, consent_accepted_at = $13, updated_at = NOW()
+				total_amount = $7, initial_fee_inr = $8, selection_fee_inr = $9,
+				registration_status = $10, payment_status = $11, confirmed_at = COALESCE($12, confirmed_at),
+				consent_accurate = $13, consent_rules = $14, consent_terms = $15, consent_privacy = $16,
+				consent_version = $17, consent_accepted_at = $18, updated_at = NOW()
 			WHERE id = $1
 			RETURNING registration_code
-		`, regID, ch.ID, in.RegistrationType, teamSize, teamID, teamName, totalAmount,
+		`, regID, ch.ID, in.RegistrationType, teamSize, teamID, teamName, totalAmount, initialFee, selectionFee,
+			initRegStatus, initPayStatus, confirmedAt,
 			in.ConsentAccurate, in.ConsentRules, in.ConsentTerms, in.ConsentPrivacy,
 			ev.TermsVersion, now).Scan(&regCode)
 		if err != nil {
@@ -535,16 +598,17 @@ func (s *RegistrationService) CreateOrUpdatePendingRegistration(ctx context.Cont
 			INSERT INTO registrations (
 				registration_code, event_id, challenge_id, registration_type, team_size,
 				team_id, team_name, team_leader_user_id, team_leader_email,
-				total_amount, currency, registration_status, payment_status,
+				total_amount, initial_fee_inr, selection_fee_inr, currency, registration_status, payment_status, confirmed_at,
 				consent_accurate, consent_rules, consent_terms, consent_privacy,
 				consent_version, consent_accepted_at
 			) VALUES (
-				$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'INR', 'PENDING_PAYMENT', 'CREATED',
-				$11, $12, $13, $14, $15, $16
+				$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'INR', $13, $14, $15,
+				$16, $17, $18, $19, $20, $21
 			)
 			RETURNING id
 		`, regCode, ev.ID, ch.ID, in.RegistrationType, teamSize,
-			teamID, teamName, leaderUserID, normLeaderEmail, totalAmount,
+			teamID, teamName, leaderUserID, normLeaderEmail, totalAmount, initialFee, selectionFee,
+			initRegStatus, initPayStatus, confirmedAt,
 			in.ConsentAccurate, in.ConsentRules, in.ConsentTerms, in.ConsentPrivacy,
 			ev.TermsVersion, now).Scan(&regID)
 		if err != nil {
@@ -622,8 +686,9 @@ func (s *RegistrationService) GetRegistrationByID(ctx context.Context, regID uui
 	err := s.pool.QueryRow(ctx, `
 		SELECT r.id, r.registration_code, r.event_id, r.challenge_id, c.slug, c.title, c.sector,
 		       r.registration_type, r.team_size, r.team_id, COALESCE(r.team_name, ''),
-		       r.team_leader_user_id, r.team_leader_email, r.total_amount, r.currency,
-		       r.registration_status, r.payment_status,
+		       r.team_leader_user_id, r.team_leader_email, r.total_amount,
+		       r.initial_fee_inr, r.selection_fee_inr, r.initial_paid_amount, r.selection_paid_amount, r.selection_status,
+		       r.currency, r.registration_status, r.payment_status,
 		       r.consent_accurate, r.consent_rules, r.consent_terms, r.consent_privacy,
 		       COALESCE(r.consent_version, ''), r.consent_accepted_at, r.confirmed_at, r.created_at, r.updated_at
 		FROM registrations r
@@ -632,8 +697,9 @@ func (s *RegistrationService) GetRegistrationByID(ctx context.Context, regID uui
 	`, regID).Scan(
 		&r.ID, &r.RegistrationCode, &r.EventID, &r.ChallengeID, &r.ChallengeSlug, &r.ChallengeTitle, &r.ChallengeSector,
 		&r.RegistrationType, &r.TeamSize, &r.TeamID, &r.TeamName,
-		&r.TeamLeaderUserID, &r.TeamLeaderEmail, &r.TotalAmount, &r.Currency,
-		&r.RegistrationStatus, &r.PaymentStatus,
+		&r.TeamLeaderUserID, &r.TeamLeaderEmail, &r.TotalAmount,
+		&r.InitialFeeINR, &r.SelectionFeeINR, &r.InitialPaidAmount, &r.SelectionPaidAmount, &r.SelectionStatus,
+		&r.Currency, &r.RegistrationStatus, &r.PaymentStatus,
 		&r.ConsentAccurate, &r.ConsentRules, &r.ConsentTerms, &r.ConsentPrivacy,
 		&r.ConsentVersion, &r.ConsentAcceptedAt, &r.ConfirmedAt, &r.CreatedAt, &r.UpdatedAt,
 	)
@@ -728,7 +794,8 @@ func (s *RegistrationService) GetParticipantRegistrations(ctx context.Context, e
 		       c.slug, c.title, c.sector,
 		       r.registration_type, r.team_size, r.team_id, COALESCE(r.team_name, ''),
 		       r.team_leader_user_id, r.team_leader_email,
-		       r.total_amount, r.currency, r.registration_status, r.payment_status,
+		       r.total_amount, r.initial_fee_inr, r.selection_fee_inr, r.initial_paid_amount, r.selection_paid_amount, r.selection_status,
+		       r.currency, r.registration_status, r.payment_status,
 		       r.consent_accurate, r.consent_rules, r.consent_terms, r.consent_privacy,
 		       COALESCE(r.consent_version, ''), r.consent_accepted_at, r.confirmed_at, r.created_at, r.updated_at
 		FROM registrations r
@@ -755,7 +822,8 @@ func (s *RegistrationService) GetParticipantRegistrations(ctx context.Context, e
 			&r.ChallengeSlug, &r.ChallengeTitle, &r.ChallengeSector,
 			&r.RegistrationType, &r.TeamSize, &r.TeamID, &r.TeamName,
 			&r.TeamLeaderUserID, &r.TeamLeaderEmail,
-			&r.TotalAmount, &r.Currency, &r.RegistrationStatus, &r.PaymentStatus,
+			&r.TotalAmount, &r.InitialFeeINR, &r.SelectionFeeINR, &r.InitialPaidAmount, &r.SelectionPaidAmount, &r.SelectionStatus,
+			&r.Currency, &r.RegistrationStatus, &r.PaymentStatus,
 			&r.ConsentAccurate, &r.ConsentRules, &r.ConsentTerms, &r.ConsentPrivacy,
 			&r.ConsentVersion, &r.ConsentAcceptedAt, &r.ConfirmedAt, &r.CreatedAt, &r.UpdatedAt,
 		); err != nil {

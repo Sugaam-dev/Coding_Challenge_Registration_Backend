@@ -152,6 +152,18 @@ func (s *AdminService) ListRegistrations(ctx context.Context, f RegistrationFilt
 	return list, total, nil
 }
 
+// sanitizeCSVCell neutralizes spreadsheet formula injection (=, +, -, @, tab, CR).
+func sanitizeCSVCell(v string) string {
+	if v == "" {
+		return v
+	}
+	switch v[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + v
+	}
+	return v
+}
+
 func (s *AdminService) ExportRegistrationsCSV(ctx context.Context, f RegistrationFilter) ([]byte, error) {
 	f.Page = 1
 	f.Limit = 5000
@@ -169,19 +181,19 @@ func (s *AdminService) ExportRegistrationsCSV(ctx context.Context, f Registratio
 	})
 	for _, it := range items {
 		_ = w.Write([]string{
-			it.RegistrationCode,
-			it.ChallengeSector,
-			it.RegistrationType,
+			sanitizeCSVCell(it.RegistrationCode),
+			sanitizeCSVCell(it.ChallengeSector),
+			sanitizeCSVCell(it.RegistrationType),
 			fmt.Sprintf("%d", it.TeamSize),
-			it.TeamName,
-			it.LeaderName,
-			it.TeamLeaderEmail,
-			it.LeaderCategory,
-			it.LeaderState,
+			sanitizeCSVCell(it.TeamName),
+			sanitizeCSVCell(it.LeaderName),
+			sanitizeCSVCell(it.TeamLeaderEmail),
+			sanitizeCSVCell(it.LeaderCategory),
+			sanitizeCSVCell(it.LeaderState),
 			fmt.Sprintf("%d", it.TotalAmount),
-			it.RegistrationStatus,
-			it.PaymentStatus,
-			it.CreatedAt,
+			sanitizeCSVCell(it.RegistrationStatus),
+			sanitizeCSVCell(it.PaymentStatus),
+			sanitizeCSVCell(it.CreatedAt),
 		})
 	}
 	w.Flush()

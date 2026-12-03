@@ -3,6 +3,7 @@ package handlers
 import (
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -36,17 +37,91 @@ type sendOTPRequest struct {
 	FullName string `json:"full_name"`
 }
 
+type participantRegisterRequest struct {
+	Email    string `json:"email"`
+	Password string `json:"password"`
+	FullName string `json:"full_name"`
+	Phone    string `json:"phone"`
+}
+
 func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
-	h.SendOTP(w, r)
+	var req participantRegisterRequest
+	if err := httputil.DecodeJSONLenient(r, &req); err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid request body.")
+		return
+	}
+	if req.Password == "" {
+		res, err := h.authSvc.SendParticipantOTP(r.Context(), req.Email, req.FullName, httputil.ClientIP(r))
+		if err != nil {
+			switch {
+			case errors.Is(err, services.ErrInvalidEmail):
+				httputil.Error(w, http.StatusBadRequest, "INVALID_EMAIL", "Please provide a valid email address.")
+			case errors.Is(err, services.ErrOTPCooldown):
+				httputil.Error(w, http.StatusTooManyRequests, "OTP_COOLDOWN", err.Error())
+			default:
+				httputil.Error(w, http.StatusInternalServerError, "OTP_ERROR", "Unable to process verification request.")
+			}
+			return
+		}
+		_ = auth.SetOTPContextCookie(w, h.cfg, req.Email, "register")
+		httputil.JSON(w, http.StatusOK, map[string]interface{}{
+			"message":          "Verification code prepared for the provided email address.",
+			"masked_email":     auth.MaskEmail(req.Email),
+			"delivery_status":  res.DeliveryStatus,
+			"cooldown_seconds": res.CooldownSecs,
+			"dev_otp":          res.DevOTP,
+		})
+		return
+	}
+
+	res, err := h.authSvc.RegisterParticipantWithPassword(r.Context(), req.Email, req.Password, req.FullName, req.Phone, httputil.ClientIP(r))
+	if err != nil {
+		switch {
+		case errors.Is(err, services.ErrInvalidEmail):
+			httputil.Error(w, http.StatusBadRequest, "INVALID_EMAIL", "Please provide a valid email address.")
+		case errors.Is(err, services.ErrInvalidFullName):
+			httputil.Error(w, http.StatusBadRequest, "INVALID_FULL_NAME", err.Error())
+		case errors.Is(err, services.ErrInvalidPhone):
+			httputil.Error(w, http.StatusBadRequest, "INVALID_PHONE", err.Error())
+		case errors.Is(err, services.ErrWeakPassword):
+			httputil.Error(w, http.StatusBadRequest, "WEAK_PASSWORD", err.Error())
+		case errors.Is(err, services.ErrEmailAlreadyRegistered):
+			httputil.Error(w, http.StatusConflict, "EMAIL_EXISTS", err.Error())
+		case errors.Is(err, services.ErrOTPCooldown):
+			httputil.Error(w, http.StatusTooManyRequests, "OTP_COOLDOWN", err.Error())
+		default:
+			httputil.Error(w, http.StatusInternalServerError, "REGISTER_ERROR", "Unable to create account.")
+		}
+		return
+	}
+	_ = auth.SetOTPContextCookie(w, h.cfg, req.Email, "register")
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{
+		"verification_required": true,
+		"message":               "Verification code sent to your email. Verify OTP to complete account registration.",
+		"masked_email":          auth.MaskEmail(req.Email),
+		"delivery_status":       res.DeliveryStatus,
+		"cooldown_seconds":      res.CooldownSecs,
+		"dev_otp":               res.DevOTP,
+	})
 }
 
 func (h *AuthHandler) SendOTP(w http.ResponseWriter, r *http.Request) {
 	var req sendOTPRequest
-	if err := httputil.DecodeJSON(r, &req); err != nil {
+	if err := httputil.DecodeJSONLenient(r, &req); err != nil {
 		httputil.Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid request body.")
 		return
 	}
-	res, err := h.authSvc.SendParticipantOTP(r.Context(), req.Email, req.FullName, httputil.ClientIP(r))
+	email := req.Email
+	purpose := "login"
+	if otpCtx, ok := auth.ReadOTPContextCookie(r, h.cfg); ok {
+		if strings.TrimSpace(email) == "" {
+			email = otpCtx.Email
+			purpose = otpCtx.Purpose
+		} else if strings.ToLower(strings.TrimSpace(email)) == otpCtx.Email {
+			purpose = otpCtx.Purpose
+		}
+	}
+	res, err := h.authSvc.SendParticipantOTP(r.Context(), email, req.FullName, httputil.ClientIP(r))
 	if err != nil {
 		switch {
 		case errors.Is(err, services.ErrInvalidEmail):
@@ -58,16 +133,42 @@ func (h *AuthHandler) SendOTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	_ = auth.SetOTPContextCookie(w, h.cfg, email, purpose)
 	httputil.JSON(w, http.StatusOK, map[string]interface{}{
 		"message":          "Verification code prepared for the provided email address.",
+		"masked_email":     auth.MaskEmail(email),
 		"delivery_status":  res.DeliveryStatus,
 		"cooldown_seconds": res.CooldownSecs,
 		"dev_otp":          res.DevOTP,
 	})
 }
 
+func (h *AuthHandler) GetOTPStatus(w http.ResponseWriter, r *http.Request) {
+	otpCtx, ok := auth.ReadOTPContextCookie(r, h.cfg)
+	if !ok {
+		httputil.JSON(w, http.StatusOK, map[string]interface{}{
+			"pending": false,
+		})
+		return
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{
+		"pending":      true,
+		"purpose":      otpCtx.Purpose,
+		"masked_email": auth.MaskEmail(otpCtx.Email),
+		"expires_at":   otpCtx.ExpiresAt,
+	})
+}
+
+func (h *AuthHandler) CancelOTP(w http.ResponseWriter, r *http.Request) {
+	auth.ClearOTPContextCookie(w, h.cfg)
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{
+		"cleared": true,
+	})
+}
+
 type verifyOTPRequest struct {
 	Email    string `json:"email"`
+	Password string `json:"password"`
 	OTP      string `json:"otp"`
 	FullName string `json:"full_name"`
 	Phone    string `json:"phone"`
@@ -79,7 +180,15 @@ func (h *AuthHandler) VerifyOTP(w http.ResponseWriter, r *http.Request) {
 		httputil.Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid request body.")
 		return
 	}
-	user, tokens, err := h.authSvc.VerifyParticipantOTP(r.Context(), req.Email, req.OTP, req.FullName, req.Phone, httputil.ClientIP(r), r.UserAgent())
+	verifyEmail := req.Email
+	if otpCtx, ok := auth.ReadOTPContextCookie(r, h.cfg); ok {
+		if strings.TrimSpace(verifyEmail) != "" && strings.ToLower(strings.TrimSpace(verifyEmail)) != otpCtx.Email {
+			httputil.Error(w, http.StatusBadRequest, "EMAIL_MISMATCH", "Verification email does not match the active verification session.")
+			return
+		}
+		verifyEmail = otpCtx.Email
+	}
+	user, tokens, err := h.authSvc.VerifyParticipantOTP(r.Context(), verifyEmail, req.OTP, req.FullName, req.Phone, httputil.ClientIP(r), r.UserAgent())
 	if err != nil {
 		switch {
 		case errors.Is(err, services.ErrInvalidEmail):
@@ -93,6 +202,7 @@ func (h *AuthHandler) VerifyOTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	auth.ClearOTPContextCookie(w, h.cfg)
 	auth.SetAuthCookies(w, h.cfg, auth.ActorParticipant, tokens.AccessToken, tokens.RefreshToken)
 	_, _ = auth.IssueCSRFCookie(w, h.cfg)
 	httputil.JSON(w, http.StatusOK, map[string]interface{}{
@@ -101,11 +211,25 @@ func (h *AuthHandler) VerifyOTP(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// ParticipantLogin routes /auth/login to OTP verification when otp is provided, or sends OTP otherwise.
+// ParticipantLogin authenticates with email + password when password is provided, or falls back to OTP flow.
 func (h *AuthHandler) ParticipantLogin(w http.ResponseWriter, r *http.Request) {
 	var req verifyOTPRequest
 	if err := httputil.DecodeJSONLenient(r, &req); err != nil {
 		httputil.Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid request body.")
+		return
+	}
+	if req.Password != "" {
+		user, tokens, err := h.authSvc.LoginParticipantWithPassword(r.Context(), req.Email, req.Password, httputil.ClientIP(r), r.UserAgent())
+		if err != nil {
+			httputil.Error(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", err.Error())
+			return
+		}
+		auth.SetAuthCookies(w, h.cfg, auth.ActorParticipant, tokens.AccessToken, tokens.RefreshToken)
+		_, _ = auth.IssueCSRFCookie(w, h.cfg)
+		httputil.JSON(w, http.StatusOK, map[string]interface{}{
+			"user":       user,
+			"session_id": tokens.SessionID,
+		})
 		return
 	}
 	if req.OTP == "" {

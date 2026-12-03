@@ -15,10 +15,15 @@ import (
 type RegistrationHandler struct {
 	regSvc   *services.RegistrationService
 	eventSvc *services.EventService
+	subSvc   *services.SubmissionService
 }
 
-func NewRegistrationHandler(regSvc *services.RegistrationService, eventSvc *services.EventService) *RegistrationHandler {
-	return &RegistrationHandler{regSvc: regSvc, eventSvc: eventSvc}
+func NewRegistrationHandler(regSvc *services.RegistrationService, eventSvc *services.EventService, subSvc ...*services.SubmissionService) *RegistrationHandler {
+	var ss *services.SubmissionService
+	if len(subSvc) > 0 {
+		ss = subSvc[0]
+	}
+	return &RegistrationHandler{regSvc: regSvc, eventSvc: eventSvc, subSvc: ss}
 }
 
 func (h *RegistrationHandler) SaveDraft(w http.ResponseWriter, r *http.Request) {
@@ -180,7 +185,64 @@ func (h *RegistrationHandler) DownloadConfirmationPDF(w http.ResponseWriter, r *
 	}
 
 	w.Header().Set("Content-Type", "application/pdf")
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s-confirmation.pdf\"", reg.RegistrationCode))
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s-confirmation.pdf"`, reg.RegistrationCode))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(pdfBytes)
+}
+
+func (h *RegistrationHandler) ListSubmissions(w http.ResponseWriter, r *http.Request) {
+	claims, ok := middleware.GetClaims(r.Context())
+	if !ok {
+		httputil.Error(w, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required.")
+		return
+	}
+	regID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_ID", "Invalid registration ID.")
+		return
+	}
+	isLeader, isMember, _ := h.regSvc.IsEmailInRegistration(r.Context(), regID, claims.Email)
+	if !isLeader && !isMember {
+		httputil.Error(w, http.StatusForbidden, "FORBIDDEN", "Access denied.")
+		return
+	}
+	list, err := h.subSvc.ListByRegistration(r.Context(), regID)
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "SUBMISSION_ERROR", "Failed to load submissions.")
+		return
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"submissions": list})
+}
+
+func (h *RegistrationHandler) UpsertSubmission(w http.ResponseWriter, r *http.Request) {
+	claims, ok := middleware.GetClaims(r.Context())
+	if !ok {
+		httputil.Error(w, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required.")
+		return
+	}
+	regID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_ID", "Invalid registration ID.")
+		return
+	}
+	var req services.SubmissionInput
+	if err := httputil.DecodeJSON(r, &req); err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid submission payload.")
+		return
+	}
+	sub, err := h.subSvc.UpsertParticipantSubmission(r.Context(), regID, claims.Email, req)
+	if err != nil {
+		switch {
+		case errors.Is(err, services.ErrSubmissionForbidden):
+			httputil.Error(w, http.StatusForbidden, "FORBIDDEN", err.Error())
+		case errors.Is(err, services.ErrSubmissionLocked):
+			httputil.Error(w, http.StatusForbidden, "SUBMISSION_LOCKED", err.Error())
+		case errors.Is(err, services.ErrRegistrationNotFound):
+			httputil.Error(w, http.StatusNotFound, "NOT_FOUND", err.Error())
+		default:
+			httputil.Error(w, http.StatusBadRequest, "SUBMISSION_ERROR", err.Error())
+		}
+		return
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"submission": sub})
 }

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -21,6 +22,7 @@ type AdminHandler struct {
 	eventSvc     *services.EventService
 	notifSvc     *notifications.Service
 	auditSvc     *services.AuditService
+	subSvc       *services.SubmissionService
 }
 
 func NewAdminHandler(
@@ -31,7 +33,12 @@ func NewAdminHandler(
 	eventSvc *services.EventService,
 	notifSvc *notifications.Service,
 	auditSvc *services.AuditService,
+	subSvc ...*services.SubmissionService,
 ) *AdminHandler {
+	var ss *services.SubmissionService
+	if len(subSvc) > 0 {
+		ss = subSvc[0]
+	}
 	return &AdminHandler{
 		adminSvc:     adminSvc,
 		analyticsSvc: analyticsSvc,
@@ -40,6 +47,7 @@ func NewAdminHandler(
 		eventSvc:     eventSvc,
 		notifSvc:     notifSvc,
 		auditSvc:     auditSvc,
+		subSvc:       ss,
 	}
 }
 
@@ -348,9 +356,145 @@ func (h *AdminHandler) SendNotification(w http.ResponseWriter, r *http.Request) 
 		httputil.Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid notification payload.")
 		return
 	}
-	res := h.notifSvc.SendTemplate(r.Context(), req.RecipientEmail, req.RecipientName, notifications.TemplateKey(req.TemplateKey), map[string]string{
-		"title":   req.Title,
-		"message": req.Message,
+	email, err := services.NormalizeEmail(req.RecipientEmail)
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_EMAIL", "Please provide a valid recipient email address.")
+		return
+	}
+	if strings.TrimSpace(req.Message) == "" {
+		httputil.Error(w, http.StatusBadRequest, "MESSAGE_REQUIRED", "Notification message cannot be empty.")
+		return
+	}
+	res := h.notifSvc.SendTemplate(r.Context(), email, strings.TrimSpace(req.RecipientName), notifications.TemplateKey(strings.TrimSpace(req.TemplateKey)), map[string]string{
+		"title":   strings.TrimSpace(req.Title),
+		"message": strings.TrimSpace(req.Message),
 	})
 	httputil.JSON(w, http.StatusOK, map[string]interface{}{"result": res})
+}
+
+func (h *AdminHandler) ListCategories(w http.ResponseWriter, r *http.Request) {
+	ev, err := h.eventSvc.GetPrimaryEvent(r.Context())
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "EVENT_ERROR", "Event not found.")
+		return
+	}
+	list, err := h.eventSvc.ListCategories(r.Context(), ev.ID, true)
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "CATEGORY_ERROR", "Failed to list categories.")
+		return
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"categories": list})
+}
+
+func (h *AdminHandler) CreateCategory(w http.ResponseWriter, r *http.Request) {
+	claims, _ := middleware.GetClaims(r.Context())
+	ev, err := h.eventSvc.GetPrimaryEvent(r.Context())
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "EVENT_ERROR", "Event not found.")
+		return
+	}
+	var req services.CategoryUpsertInput
+	if err := httputil.DecodeJSON(r, &req); err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid category payload.")
+		return
+	}
+	cat, err := h.eventSvc.CreateCategory(r.Context(), ev.ID, req)
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "CATEGORY_CREATE_ERROR", err.Error())
+		return
+	}
+	if claims != nil {
+		aid, _ := uuid.Parse(claims.UserID)
+		h.auditSvc.Log(r.Context(), "admin", &aid, claims.Email, "admin_create_category", "challenge_category", cat.Slug, req, httputil.ClientIP(r), r.UserAgent())
+	}
+	httputil.JSON(w, http.StatusCreated, map[string]interface{}{"category": cat})
+}
+
+func (h *AdminHandler) UpdateCategory(w http.ResponseWriter, r *http.Request) {
+	claims, _ := middleware.GetClaims(r.Context())
+	slug := chi.URLParam(r, "slug")
+	var req services.CategoryUpsertInput
+	if err := httputil.DecodeJSON(r, &req); err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid category payload.")
+		return
+	}
+	cat, err := h.eventSvc.UpdateCategory(r.Context(), slug, req)
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "CATEGORY_UPDATE_ERROR", err.Error())
+		return
+	}
+	if claims != nil {
+		aid, _ := uuid.Parse(claims.UserID)
+		h.auditSvc.Log(r.Context(), "admin", &aid, claims.Email, "admin_update_category", "challenge_category", slug, req, httputil.ClientIP(r), r.UserAgent())
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"category": cat})
+}
+
+func (h *AdminHandler) DeleteCategory(w http.ResponseWriter, r *http.Request) {
+	claims, _ := middleware.GetClaims(r.Context())
+	slug := chi.URLParam(r, "slug")
+	if err := h.eventSvc.DeleteCategory(r.Context(), slug); err != nil {
+		httputil.Error(w, http.StatusBadRequest, "CATEGORY_DELETE_ERROR", err.Error())
+		return
+	}
+	if claims != nil {
+		aid, _ := uuid.Parse(claims.UserID)
+		h.auditSvc.Log(r.Context(), "admin", &aid, claims.Email, "admin_delete_category", "challenge_category", slug, nil, httputil.ClientIP(r), r.UserAgent())
+	}
+	httputil.JSON(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+func (h *AdminHandler) ListSubmissions(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	roundNum, _ := strconv.Atoi(q.Get("round"))
+	page, _ := strconv.Atoi(q.Get("page"))
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	if page < 1 {
+		page = 1
+	}
+	if limit < 1 || limit > 100 {
+		limit = 25
+	}
+	list, total, err := h.subSvc.ListAdmin(r.Context(), roundNum, q.Get("review_status"), page, limit)
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "SUBMISSIONS_ERROR", "Failed to list submissions.")
+		return
+	}
+	httputil.JSONWithMeta(w, http.StatusOK, map[string]interface{}{"submissions": list}, map[string]int{
+		"page":  page,
+		"limit": limit,
+		"total": total,
+	})
+}
+
+type reviewSubmissionReq struct {
+	ReviewStatus  string `json:"review_status"`
+	Score         *int   `json:"score"`
+	ReviewerNotes string `json:"reviewer_notes"`
+}
+
+func (h *AdminHandler) ReviewSubmission(w http.ResponseWriter, r *http.Request) {
+	claims, _ := middleware.GetClaims(r.Context())
+	subID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_ID", "Invalid submission ID.")
+		return
+	}
+	var req reviewSubmissionReq
+	if err := httputil.DecodeJSON(r, &req); err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid review payload.")
+		return
+	}
+	var aid uuid.UUID
+	var aEmail string
+	if claims != nil {
+		aid, _ = uuid.Parse(claims.UserID)
+		aEmail = claims.Email
+	}
+	sub, err := h.subSvc.ReviewAdmin(r.Context(), subID, aid, aEmail, req.ReviewStatus, req.Score, req.ReviewerNotes, httputil.ClientIP(r), r.UserAgent())
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "REVIEW_ERROR", err.Error())
+		return
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"submission": sub})
 }

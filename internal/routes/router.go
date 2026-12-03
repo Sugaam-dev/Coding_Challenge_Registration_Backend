@@ -83,6 +83,8 @@ func NewRouter(d Dependencies) http.Handler {
 		// Authentication endpoints (Participant & Session management)
 		api.Route("/auth", func(ar chi.Router) {
 			ar.Get("/csrf", d.AuthHandler.GetCSRF)
+			ar.Get("/otp-status", d.AuthHandler.GetOTPStatus)
+			ar.Post("/cancel-otp", d.AuthHandler.CancelOTP)
 			ar.With(
 				middleware.RateLimit(d.Cache, "otp_send", 10, 5*time.Minute, d.Config),
 				middleware.RateLimitEmail(d.Cache, "otp_send", 5, 5*time.Minute),
@@ -120,6 +122,8 @@ func NewRouter(d Dependencies) http.Handler {
 			rr.Get("/me", d.Registration.GetMyRegistrations)
 			rr.Get("/{id}", d.Registration.GetRegistration)
 			rr.Get("/{id}/pdf", d.Registration.DownloadConfirmationPDF)
+			rr.Get("/{id}/submissions", d.Registration.ListSubmissions)
+			rr.Put("/{id}/submissions", d.Registration.UpsertSubmission)
 		})
 
 		// Payment routes
@@ -159,6 +163,8 @@ func NewRouter(d Dependencies) http.Handler {
 					readers.Get("/inquiries", d.Admin.ListInquiries)
 					readers.Get("/notifications", d.Admin.ListNotifications)
 					readers.Get("/challenges", d.Admin.ListAllChallenges)
+					readers.Get("/challenge-categories", d.Admin.ListCategories)
+					readers.Get("/submissions", d.Admin.ListSubmissions)
 				})
 
 				// Financial records & reconciliation restricted to Super Admin & Finance Manager
@@ -169,14 +175,18 @@ func NewRouter(d Dependencies) http.Handler {
 					fin.Post("/payments/{order_id}/reconcile", d.Admin.ReconcilePayment)
 				})
 
-				// Event configuration, challenges, inquiries & notifications restricted to Super Admin & Event Manager
+				// Event configuration, challenges, categories, submissions, inquiries & notifications restricted to Super Admin & Event Manager
 				prot.With(middleware.RequireAdminRole(
 					models.RoleSuperAdmin, models.RoleEventManager,
 				)).Group(func(evt chi.Router) {
 					evt.Put("/event-config", d.Admin.UpdateEventConfig)
+					evt.Post("/challenge-categories", d.Admin.CreateCategory)
+					evt.Put("/challenge-categories/{slug}", d.Admin.UpdateCategory)
+					evt.Delete("/challenge-categories/{slug}", d.Admin.DeleteCategory)
 					evt.Post("/challenges", d.Admin.CreateChallenge)
 					evt.Put("/challenges/{slug}", d.Admin.UpdateChallenge)
 					evt.Delete("/challenges/{slug}", d.Admin.DeleteChallenge)
+					evt.Patch("/submissions/{id}/review", d.Admin.ReviewSubmission)
 					evt.Patch("/inquiries/{id}", d.Admin.UpdateInquiry)
 					evt.Post("/notifications/send", d.Admin.SendNotification)
 				})

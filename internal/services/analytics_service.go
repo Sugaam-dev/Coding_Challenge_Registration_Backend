@@ -6,14 +6,22 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/pmrg/code-for-society/backend/internal/database"
 )
 
+const cacheKeyAnalyticsOverview = "cache:analytics:overview"
+
 type AnalyticsService struct {
-	pool *pgxpool.Pool
+	pool  *pgxpool.Pool
+	cache database.CacheStore
 }
 
-func NewAnalyticsService(pool *pgxpool.Pool) *AnalyticsService {
-	return &AnalyticsService{pool: pool}
+func NewAnalyticsService(pool *pgxpool.Pool, cache ...database.CacheStore) *AnalyticsService {
+	var c database.CacheStore
+	if len(cache) > 0 {
+		c = cache[0]
+	}
+	return &AnalyticsService{pool: pool, cache: c}
 }
 
 func (s *AnalyticsService) TrackEvent(ctx context.Context, eventName, fingerprint, pagePath, challengeSlug, regType string, meta map[string]interface{}) error {
@@ -83,6 +91,14 @@ type FunnelMetrics struct {
 }
 
 func (s *AnalyticsService) GetOverview(ctx context.Context) (*OverviewStats, error) {
+	if s.cache != nil {
+		if raw, hit, err := s.cache.Get(ctx, cacheKeyAnalyticsOverview); err == nil && hit {
+			var cached OverviewStats
+			if json.Unmarshal([]byte(raw), &cached) == nil {
+				return &cached, nil
+			}
+		}
+	}
 	stats := &OverviewStats{}
 
 	err := s.pool.QueryRow(ctx, `
@@ -210,6 +226,12 @@ func (s *AnalyticsService) GetOverview(ctx context.Context) (*OverviewStats, err
 
 	if stats.Funnel.RegistrationVisits > 0 {
 		stats.Funnel.ConversionRate = float64(stats.ConfirmedRegistrations) * 100 / float64(stats.Funnel.RegistrationVisits)
+	}
+
+	if s.cache != nil {
+		if b, err := json.Marshal(stats); err == nil {
+			_ = s.cache.Set(ctx, cacheKeyAnalyticsOverview, string(b), 30*time.Second)
+		}
 	}
 
 	return stats, nil

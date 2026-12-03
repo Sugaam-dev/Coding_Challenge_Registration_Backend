@@ -107,14 +107,20 @@ func (s *PaymentService) CreateOrder(ctx context.Context, registrationID uuid.UU
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var leaderEmail, regStatus, payStatus, regCode, currency string
-	var totalAmount int
+	var leaderEmail, regStatus, payStatus, regCode, currency, selStatus string
+	var totalAmount, initialFee, selectionFee, initialPaid, selectionPaid int
 	err = tx.QueryRow(ctx, `
-		SELECT team_leader_email, registration_status, payment_status, registration_code, total_amount, currency
+		SELECT team_leader_email, registration_status, payment_status, registration_code,
+		       total_amount, initial_fee_inr, selection_fee_inr, initial_paid_amount, selection_paid_amount,
+		       selection_status, currency
 		FROM registrations
 		WHERE id = $1
 		FOR UPDATE
-	`, registrationID).Scan(&leaderEmail, &regStatus, &payStatus, &regCode, &totalAmount, &currency)
+	`, registrationID).Scan(
+		&leaderEmail, &regStatus, &payStatus, &regCode,
+		&totalAmount, &initialFee, &selectionFee, &initialPaid, &selectionPaid,
+		&selStatus, &currency,
+	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrRegistrationNotFound
@@ -125,19 +131,28 @@ func (s *PaymentService) CreateOrder(ctx context.Context, registrationID uuid.UU
 	if !strings.EqualFold(leaderEmail, callerEmail) {
 		return nil, ErrPaymentForbidden
 	}
-	if regStatus == "CONFIRMED" || payStatus == "SUCCESS" {
+
+	payStage := "INITIAL"
+	payableAmount := totalAmount
+	if initialFee > 0 && initialPaid < initialFee && regStatus != "CONFIRMED" {
+		payStage = "INITIAL"
+		payableAmount = initialFee
+	} else if (regStatus == "CONFIRMED" || payStatus == "SUCCESS") && selStatus == "SHORTLISTED" && selectionFee > 0 && selectionPaid < selectionFee {
+		payStage = "SELECTION"
+		payableAmount = selectionFee
+	} else if regStatus == "CONFIRMED" || payStatus == "SUCCESS" {
 		return nil, ErrAlreadyConfirmed
 	}
 
-	// Reconcile or block if a CREATED/PENDING payment already exists
+	// Reconcile or block if a CREATED/PENDING payment already exists for this stage
 	var existingOrderID, existingStatus string
 	err = tx.QueryRow(ctx, `
 		SELECT order_id, payment_status
 		FROM payments
-		WHERE registration_id = $1 AND payment_status IN ('CREATED', 'PENDING')
+		WHERE registration_id = $1 AND payment_stage = $2 AND payment_status IN ('CREATED', 'PENDING')
 		ORDER BY created_at DESC
 		LIMIT 1
-	`, registrationID).Scan(&existingOrderID, &existingStatus)
+	`, registrationID, payStage).Scan(&existingOrderID, &existingStatus)
 	if err == nil {
 		if existingStatus == "PENDING" {
 			return nil, ErrPendingPaymentExists
@@ -146,12 +161,12 @@ func (s *PaymentService) CreateOrder(ctx context.Context, registrationID uuid.UU
 		var existingPay models.Payment
 		err = tx.QueryRow(ctx, `
 			SELECT id, registration_id, order_id, COALESCE(transaction_id, ''), amount, currency,
-			       provider, payment_status, COALESCE(provider_reference, ''), COALESCE(provider_session_id, ''),
+			       provider, payment_stage, payment_status, COALESCE(provider_reference, ''), COALESCE(provider_session_id, ''),
 			       COALESCE(failure_reason, ''), verified_at, created_at, updated_at
 			FROM payments WHERE order_id = $1
 		`, existingOrderID).Scan(
 			&existingPay.ID, &existingPay.RegistrationID, &existingPay.OrderID, &existingPay.TransactionID,
-			&existingPay.Amount, &existingPay.Currency, &existingPay.Provider, &existingPay.PaymentStatus,
+			&existingPay.Amount, &existingPay.Currency, &existingPay.Provider, &existingPay.PaymentStage, &existingPay.PaymentStatus,
 			&existingPay.ProviderReference, &existingPay.ProviderSessionID, &existingPay.FailureReason,
 			&existingPay.VerifiedAt, &existingPay.CreatedAt, &existingPay.UpdatedAt,
 		)
@@ -169,7 +184,7 @@ func (s *PaymentService) CreateOrder(ctx context.Context, registrationID uuid.UU
 	orderID := fmt.Sprintf("ORD-%s-%s", strings.TrimPrefix(regCode, "PMRG-CFS-"), strings.ToUpper(uuid.NewString()[:6]))
 	orderResp, err := s.provider.CreateOrder(ctx, payments.OrderRequest{
 		OrderID:       orderID,
-		AmountINR:     totalAmount,
+		AmountINR:     payableAmount,
 		Currency:      currency,
 		CustomerID:    registrationID.String(),
 		CustomerName:  leaderName,
@@ -183,23 +198,23 @@ func (s *PaymentService) CreateOrder(ctx context.Context, registrationID uuid.UU
 	var pay models.Payment
 	err = tx.QueryRow(ctx, `
 		INSERT INTO payments (
-			registration_id, order_id, amount, currency, provider, payment_status,
+			registration_id, order_id, amount, currency, provider, payment_stage, payment_status,
 			provider_reference, provider_session_id
-		) VALUES ($1, $2, $3, $4, $5, 'CREATED', $6, $7)
+		) VALUES ($1, $2, $3, $4, $5, $6, 'CREATED', $7, $8)
 		RETURNING id, registration_id, order_id, COALESCE(transaction_id, ''), amount, currency,
-		          provider, payment_status, COALESCE(provider_reference, ''), COALESCE(provider_session_id, ''),
+		          provider, payment_stage, payment_status, COALESCE(provider_reference, ''), COALESCE(provider_session_id, ''),
 		          COALESCE(failure_reason, ''), verified_at, created_at, updated_at
-	`, registrationID, orderResp.OrderID, totalAmount, currency, orderResp.Provider,
+	`, registrationID, orderResp.OrderID, payableAmount, currency, orderResp.Provider, payStage,
 		orderResp.ProviderReference, orderResp.ProviderSessionID).Scan(
 		&pay.ID, &pay.RegistrationID, &pay.OrderID, &pay.TransactionID, &pay.Amount, &pay.Currency,
-		&pay.Provider, &pay.PaymentStatus, &pay.ProviderReference, &pay.ProviderSessionID,
+		&pay.Provider, &pay.PaymentStage, &pay.PaymentStatus, &pay.ProviderReference, &pay.ProviderSessionID,
 		&pay.FailureReason, &pay.VerifiedAt, &pay.CreatedAt, &pay.UpdatedAt,
 	)
 	if err != nil {
 		return nil, err
 	}
 
-	reqPayload, _ := json.Marshal(map[string]interface{}{"amount": totalAmount, "currency": currency})
+	reqPayload, _ := json.Marshal(map[string]interface{}{"amount": payableAmount, "currency": currency, "stage": payStage})
 	respPayload, _ := json.Marshal(orderResp)
 	_, err = tx.Exec(ctx, `
 		INSERT INTO payment_attempts (payment_id, registration_id, attempt_number, provider, status, request_payload, response_payload)
@@ -308,17 +323,17 @@ func (s *PaymentService) applyPaymentStatusAtomic(ctx context.Context, orderID, 
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var payID, regID uuid.UUID
-	var oldPayStatus, oldRegStatus, leaderEmail, provider string
+	var oldPayStatus, oldRegStatus, leaderEmail, provider, payStage string
 	var expectedAmount int
 	var currency string
 
 	err = tx.QueryRow(ctx, `
-		SELECT p.id, p.registration_id, p.payment_status, r.registration_status, r.team_leader_email, p.provider, p.amount, p.currency
+		SELECT p.id, p.registration_id, p.payment_status, r.registration_status, r.team_leader_email, p.provider, p.payment_stage, p.amount, p.currency
 		FROM payments p
 		JOIN registrations r ON r.id = p.registration_id
 		WHERE p.order_id = $1
 		FOR UPDATE OF p, r
-	`, orderID).Scan(&payID, &regID, &oldPayStatus, &oldRegStatus, &leaderEmail, &provider, &expectedAmount, &currency)
+	`, orderID).Scan(&payID, &regID, &oldPayStatus, &oldRegStatus, &leaderEmail, &provider, &payStage, &expectedAmount, &currency)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, nil, ErrOrderNotFound
@@ -353,9 +368,13 @@ func (s *PaymentService) applyPaymentStatusAtomic(ctx context.Context, orderID, 
 		confirmedAt = &now
 		newRegStatus = "CONFIRMED"
 	case "PENDING":
-		newRegStatus = "PAYMENT_PROCESSING"
+		if payStage != "SELECTION" {
+			newRegStatus = "PAYMENT_PROCESSING"
+		}
 	case "FAILED", "CANCELLED", "EXPIRED":
-		newRegStatus = "PENDING_PAYMENT"
+		if payStage != "SELECTION" {
+			newRegStatus = "PENDING_PAYMENT"
+		}
 	}
 
 	_, err = tx.Exec(ctx, `
@@ -372,14 +391,40 @@ func (s *PaymentService) applyPaymentStatusAtomic(ctx context.Context, orderID, 
 		return nil, nil, err
 	}
 
-	_, err = tx.Exec(ctx, `
-		UPDATE registrations SET
-			payment_status = $2,
-			registration_status = $3,
-			confirmed_at = COALESCE($4, confirmed_at),
-			updated_at = NOW()
-		WHERE id = $1
-	`, regID, targetStatus, newRegStatus, confirmedAt)
+	if payStage == "SELECTION" {
+		if targetStatus == "SUCCESS" {
+			_, err = tx.Exec(ctx, `
+				UPDATE registrations SET
+					selection_paid_amount = $2,
+					total_amount = initial_paid_amount + $2,
+					payment_status = 'SUCCESS',
+					registration_status = 'CONFIRMED',
+					updated_at = NOW()
+				WHERE id = $1
+			`, regID, expectedAmount)
+		}
+	} else {
+		if targetStatus == "SUCCESS" {
+			_, err = tx.Exec(ctx, `
+				UPDATE registrations SET
+					initial_paid_amount = $2,
+					payment_status = $3,
+					registration_status = $4,
+					confirmed_at = COALESCE($5, confirmed_at),
+					updated_at = NOW()
+				WHERE id = $1
+			`, regID, expectedAmount, targetStatus, newRegStatus, confirmedAt)
+		} else {
+			_, err = tx.Exec(ctx, `
+				UPDATE registrations SET
+					payment_status = $2,
+					registration_status = $3,
+					confirmed_at = COALESCE($4, confirmed_at),
+					updated_at = NOW()
+				WHERE id = $1
+			`, regID, targetStatus, newRegStatus, confirmedAt)
+		}
+	}
 	if err != nil {
 		return nil, nil, err
 	}

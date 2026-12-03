@@ -29,9 +29,15 @@ func (h *PublicHandler) GetEvent(w http.ResponseWriter, r *http.Request) {
 		httputil.Error(w, http.StatusInternalServerError, "CHALLENGE_FETCH_ERROR", "Failed to load challenges.")
 		return
 	}
+	categories, err := h.eventSvc.ListCategories(r.Context(), ev.ID, false)
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "CATEGORY_FETCH_ERROR", "Failed to load categories.")
+		return
+	}
 	httputil.JSON(w, http.StatusOK, map[string]interface{}{
 		"event":      ev,
 		"challenges": challenges,
+		"categories": categories,
 	})
 }
 
@@ -45,6 +51,16 @@ func (h *PublicHandler) ListChallenges(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		httputil.Error(w, http.StatusInternalServerError, "CHALLENGE_FETCH_ERROR", "Failed to load challenges.")
 		return
+	}
+	catFilter := strings.TrimSpace(r.URL.Query().Get("category"))
+	if catFilter != "" {
+		filtered := challenges[:0]
+		for _, c := range challenges {
+			if strings.EqualFold(c.CategorySlug, catFilter) || strings.EqualFold(c.Sector, catFilter) {
+				filtered = append(filtered, c)
+			}
+		}
+		challenges = filtered
 	}
 	httputil.JSON(w, http.StatusOK, map[string]interface{}{"challenges": challenges})
 }
@@ -77,11 +93,18 @@ func (h *PublicHandler) SubmitContact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	email, err := services.NormalizeEmail(req.Email)
-	if err != nil || strings.TrimSpace(req.Name) == "" || strings.TrimSpace(req.Subject) == "" || strings.TrimSpace(req.Message) == "" {
+	name := strings.TrimSpace(req.Name)
+	subject := strings.TrimSpace(req.Subject)
+	message := strings.TrimSpace(req.Message)
+	if err != nil || name == "" || subject == "" || message == "" {
 		httputil.Error(w, http.StatusBadRequest, "VALIDATION_ERROR", "Name, valid email, subject, and message are required.")
 		return
 	}
-	if err := h.eventSvc.SaveContactInquiry(r.Context(), strings.TrimSpace(req.Name), email, strings.TrimSpace(req.Subject), strings.TrimSpace(req.Message)); err != nil {
+	if len(name) > 150 || len(subject) > 200 || len(message) > 5000 {
+		httputil.Error(w, http.StatusBadRequest, "VALIDATION_ERROR", "Input exceeds maximum allowed length (name <= 150, subject <= 200, message <= 5000).")
+		return
+	}
+	if err := h.eventSvc.SaveContactInquiry(r.Context(), name, email, subject, message); err != nil {
 		httputil.Error(w, http.StatusInternalServerError, "CONTACT_ERROR", "Unable to submit contact inquiry.")
 		return
 	}

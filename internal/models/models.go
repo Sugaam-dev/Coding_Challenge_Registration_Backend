@@ -83,13 +83,26 @@ type Event struct {
 }
 
 type RegistrationTier struct {
-	Code        string `json:"code"`
-	Label       string `json:"label"`
-	TeamSize    int    `json:"team_size"`
-	FeeINR      int    `json:"fee_inr"`
-	Description string `json:"description"`
-	IsActive    bool   `json:"is_active"`
-	SortOrder   int    `json:"sort_order"`
+	Code            string `json:"code"`
+	Label           string `json:"label"`
+	TeamSize        int    `json:"team_size"`
+	FeeINR          int    `json:"fee_inr"`
+	InitialFeeINR   int    `json:"initial_fee_inr"`
+	SelectionFeeINR int    `json:"selection_fee_inr"`
+	Description     string `json:"description"`
+	IsActive        bool   `json:"is_active"`
+	SortOrder       int    `json:"sort_order"`
+}
+
+type ChallengeCategory struct {
+	ID          uuid.UUID `json:"id"`
+	EventID     uuid.UUID `json:"event_id"`
+	Slug        string    `json:"slug"`
+	Name        string    `json:"name"`
+	Description string    `json:"description"`
+	AccentColor string    `json:"accent_color"`
+	SortOrder   int       `json:"sort_order"`
+	IsActive    bool      `json:"is_active"`
 }
 
 type ContactInquiry struct {
@@ -120,6 +133,9 @@ type NotificationRecord struct {
 type Challenge struct {
 	ID                   uuid.UUID       `json:"id"`
 	EventID              uuid.UUID       `json:"event_id"`
+	CategoryID           *uuid.UUID      `json:"category_id,omitempty"`
+	CategorySlug         string          `json:"category_slug,omitempty"`
+	CategoryName         string          `json:"category_name,omitempty"`
 	Slug                 string          `json:"slug"`
 	Code                 string          `json:"code"`
 	Sector               string          `json:"sector"`
@@ -196,8 +212,13 @@ type Registration struct {
 	TeamName           string        `json:"team_name,omitempty"`
 	TeamLeaderUserID   uuid.UUID     `json:"team_leader_user_id"`
 	TeamLeaderEmail    string        `json:"team_leader_email"`
-	TotalAmount        int           `json:"total_amount"`
-	Currency           string        `json:"currency"`
+	TotalAmount         int           `json:"total_amount"`
+	InitialFeeINR       int           `json:"initial_fee_inr"`
+	SelectionFeeINR     int           `json:"selection_fee_inr"`
+	InitialPaidAmount   int           `json:"initial_paid_amount"`
+	SelectionPaidAmount int           `json:"selection_paid_amount"`
+	SelectionStatus     string        `json:"selection_status"`
+	Currency            string        `json:"currency"`
 	RegistrationStatus string        `json:"registration_status"`
 	PaymentStatus      string        `json:"payment_status"`
 	ConsentAccurate    bool          `json:"consent_accurate"`
@@ -239,6 +260,7 @@ type Payment struct {
 	Amount            int        `json:"amount"`
 	Currency          string     `json:"currency"`
 	Provider          string     `json:"provider"`
+	PaymentStage      string     `json:"payment_stage"`
 	PaymentStatus     string     `json:"payment_status"`
 	ProviderReference string     `json:"provider_reference,omitempty"`
 	ProviderSessionID string     `json:"provider_session_id,omitempty"`
@@ -246,6 +268,32 @@ type Payment struct {
 	VerifiedAt        *time.Time `json:"verified_at,omitempty"`
 	CreatedAt         time.Time  `json:"created_at"`
 	UpdatedAt         time.Time  `json:"updated_at"`
+}
+
+type Submission struct {
+	ID               uuid.UUID  `json:"id"`
+	RegistrationID   uuid.UUID  `json:"registration_id"`
+	RegistrationCode string     `json:"registration_code,omitempty"`
+	TeamName         string     `json:"team_name,omitempty"`
+	TeamLeaderEmail  string     `json:"team_leader_email,omitempty"`
+	ChallengeTitle   string     `json:"challenge_title,omitempty"`
+	ChallengeSector  string     `json:"challenge_sector,omitempty"`
+	RoundNumber      int        `json:"round_number"`
+	Title            string     `json:"title"`
+	Summary          string     `json:"summary"`
+	PitchURL         string     `json:"pitch_url,omitempty"`
+	RepoURL          string     `json:"repo_url,omitempty"`
+	DemoVideoURL     string     `json:"demo_video_url,omitempty"`
+	LiveURL          string     `json:"live_url,omitempty"`
+	SetupNotes       string     `json:"setup_notes,omitempty"`
+	TestResults      string     `json:"test_results,omitempty"`
+	ReviewStatus     string     `json:"review_status"`
+	Score            *int       `json:"score,omitempty"`
+	ReviewerNotes    string     `json:"reviewer_notes,omitempty"`
+	ReviewedBy       *uuid.UUID `json:"reviewed_by,omitempty"`
+	ReviewedAt       *time.Time `json:"reviewed_at,omitempty"`
+	SubmittedAt      time.Time  `json:"submitted_at"`
+	UpdatedAt        time.Time  `json:"updated_at"`
 }
 
 type AuditLog struct {
