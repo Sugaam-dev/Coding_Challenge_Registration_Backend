@@ -85,6 +85,12 @@ type Config struct {
 	OTPTTLMinutes          int
 	OTPMaxAttempts         int
 	OTPResendCooldownSecs  int
+
+	InvoiceCompanyName    string
+	InvoiceCompanyAddress string
+	InvoiceCompanyState   string
+	InvoiceGSTIN          string
+	InvoiceSACCode        string
 }
 
 func Load() (*Config, error) {
@@ -163,6 +169,11 @@ func Load() (*Config, error) {
 		OTPTTLMinutes:          reqInt("OTP_TTL_MINUTES"),
 		OTPMaxAttempts:         reqInt("OTP_MAX_ATTEMPTS"),
 		OTPResendCooldownSecs:  reqInt("OTP_RESEND_COOLDOWN_SECONDS"),
+		InvoiceCompanyName:     getEnv("INVOICE_COMPANY_NAME", "PMRG Solutions"),
+		InvoiceCompanyAddress:  getEnv("INVOICE_COMPANY_ADDRESS", "All-India Innovation Code Challenge Desk, India"),
+		InvoiceCompanyState:    getEnv("INVOICE_SUPPLIER_STATE", ""),
+		InvoiceGSTIN:           getEnv("INVOICE_GSTIN", ""),
+		InvoiceSACCode:         getEnv("INVOICE_SAC_CODE", "998596"),
 	}
 
 	if len(missing) > 0 {

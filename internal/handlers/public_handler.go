@@ -7,15 +7,27 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/pmrg/code-for-society/backend/internal/httputil"
+	"github.com/pmrg/code-for-society/backend/internal/notifications"
 	"github.com/pmrg/code-for-society/backend/internal/services"
 )
 
 type PublicHandler struct {
-	eventSvc *services.EventService
+	eventSvc      *services.EventService
+	notif         *notifications.Service
+	fallbackAdmin string
 }
 
-func NewPublicHandler(eventSvc *services.EventService) *PublicHandler {
-	return &PublicHandler{eventSvc: eventSvc}
+func NewPublicHandler(eventSvc *services.EventService, extra ...interface{}) *PublicHandler {
+	h := &PublicHandler{eventSvc: eventSvc}
+	for _, x := range extra {
+		switch v := x.(type) {
+		case *notifications.Service:
+			h.notif = v
+		case string:
+			h.fallbackAdmin = v
+		}
+	}
+	return h
 }
 
 func (h *PublicHandler) GetEvent(w http.ResponseWriter, r *http.Request) {
@@ -100,13 +112,26 @@ func (h *PublicHandler) SubmitContact(w http.ResponseWriter, r *http.Request) {
 		httputil.Error(w, http.StatusBadRequest, "VALIDATION_ERROR", "Name, valid email, subject, and message are required.")
 		return
 	}
-	if len(name) > 150 || len(subject) > 200 || len(message) > 5000 {
-		httputil.Error(w, http.StatusBadRequest, "VALIDATION_ERROR", "Input exceeds maximum allowed length (name <= 150, subject <= 200, message <= 5000).")
+	if len(name) < 2 || len(name) > 150 || len(subject) < 3 || len(subject) > 200 || len(message) < 10 || len(message) > 5000 {
+		httputil.Error(w, http.StatusBadRequest, "VALIDATION_ERROR", "Name (2–150 chars), subject (3–200 chars), and message (10–5000 chars) are required.")
 		return
 	}
 	if err := h.eventSvc.SaveContactInquiry(r.Context(), name, email, subject, message); err != nil {
 		httputil.Error(w, http.StatusInternalServerError, "CONTACT_ERROR", "Unable to submit contact inquiry.")
 		return
+	}
+	if h.notif != nil {
+		target := h.fallbackAdmin
+		if ev, evErr := h.eventSvc.GetPrimaryEvent(r.Context()); evErr == nil && ev.ContactEmail != nil && strings.TrimSpace(*ev.ContactEmail) != "" {
+			target = strings.TrimSpace(*ev.ContactEmail)
+		}
+		if target != "" {
+			_ = h.notif.SendTemplate(r.Context(), target, "Admin", notifications.TplAdminInquiryAlert, map[string]string{
+				"sender_email": email,
+				"subject":      subject,
+				"message":      message,
+			})
+		}
 	}
 	httputil.JSON(w, http.StatusCreated, map[string]string{"message": "Your message has been recorded for PMRG Solutions."})
 }

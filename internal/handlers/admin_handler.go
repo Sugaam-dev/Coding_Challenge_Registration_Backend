@@ -72,6 +72,9 @@ func (h *AdminHandler) ListRegistrations(w http.ResponseWriter, r *http.Request)
 		RegistrationType:    q.Get("type"),
 		ParticipantCategory: q.Get("category"),
 		PaymentStatus:       q.Get("payment_status"),
+		RegistrationStatus:  q.Get("registration_status"),
+		WillingToPay:        q.Get("willing_to_pay"),
+		Sort:                q.Get("sort"),
 		Page:                page,
 		Limit:               limit,
 	}
@@ -110,6 +113,9 @@ func (h *AdminHandler) ExportRegistrationsCSV(w http.ResponseWriter, r *http.Req
 		RegistrationType:    q.Get("type"),
 		ParticipantCategory: q.Get("category"),
 		PaymentStatus:       q.Get("payment_status"),
+		RegistrationStatus:  q.Get("registration_status"),
+		WillingToPay:        q.Get("willing_to_pay"),
+		Sort:                q.Get("sort"),
 	}
 	data, err := h.adminSvc.ExportRegistrationsCSV(r.Context(), filter)
 	if err != nil {
@@ -207,13 +213,14 @@ func (h *AdminHandler) UpdateEventTiers(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var req struct {
+		GSTRatePercent    *int                      `json:"gst_rate_percent"`
 		RegistrationTiers []models.RegistrationTier `json:"registration_tiers"`
 	}
 	if err := httputil.DecodeJSON(r, &req); err != nil {
 		httputil.Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid tiers payload.")
 		return
 	}
-	updated, err := h.eventSvc.UpdateEventTiers(r.Context(), ev.ID, req.RegistrationTiers)
+	updated, err := h.eventSvc.UpdateEventTiers(r.Context(), ev.ID, req.RegistrationTiers, req.GSTRatePercent)
 	if err != nil {
 		httputil.Error(w, http.StatusBadRequest, "TIERS_UPDATE_ERROR", err.Error())
 		return
@@ -578,4 +585,59 @@ func (h *AdminHandler) ReviewSubmission(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	httputil.JSON(w, http.StatusOK, map[string]interface{}{"submission": sub})
+}
+
+func (h *AdminHandler) UpdatePaymentAccess(w http.ResponseWriter, r *http.Request) {
+	claims, ok := middleware.GetClaims(r.Context())
+	if !ok {
+		httputil.Error(w, http.StatusUnauthorized, "ADMIN_UNAUTHORIZED", "Admin authentication required.")
+		return
+	}
+	aid, _ := uuid.Parse(claims.UserID)
+	regID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_ID", "Invalid registration ID.")
+		return
+	}
+
+	var req services.PaymentAccessInput
+	if err := httputil.DecodeJSON(r, &req); err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid payment access payload.")
+		return
+	}
+
+	reg, err := h.adminSvc.AdminUpdatePaymentAccess(r.Context(), regID, req, aid, claims.Email, httputil.ClientIP(r), r.UserAgent())
+	if err != nil {
+		if errors.Is(err, services.ErrRegistrationNotFound) {
+			httputil.Error(w, http.StatusNotFound, "NOT_FOUND", err.Error())
+			return
+		}
+		httputil.Error(w, http.StatusBadRequest, "PAYMENT_ACCESS_ERROR", err.Error())
+		return
+	}
+	h.analyticsSvc.InvalidateOverviewCache(r.Context())
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"registration": reg})
+}
+
+func (h *AdminHandler) BulkUpdatePaymentAccess(w http.ResponseWriter, r *http.Request) {
+	claims, ok := middleware.GetClaims(r.Context())
+	if !ok {
+		httputil.Error(w, http.StatusUnauthorized, "ADMIN_UNAUTHORIZED", "Admin authentication required.")
+		return
+	}
+	aid, _ := uuid.Parse(claims.UserID)
+
+	var req services.BulkPaymentAccessInput
+	if err := httputil.DecodeJSON(r, &req); err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid bulk payment access payload.")
+		return
+	}
+
+	res, err := h.adminSvc.AdminBulkUpdatePaymentAccess(r.Context(), req, aid, claims.Email, httputil.ClientIP(r), r.UserAgent())
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "BULK_PAYMENT_ACCESS_ERROR", err.Error())
+		return
+	}
+	h.analyticsSvc.InvalidateOverviewCache(r.Context())
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"result": res})
 }

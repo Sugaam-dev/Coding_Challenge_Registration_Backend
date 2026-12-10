@@ -101,6 +101,14 @@ func NewRouter(d Dependencies) http.Handler {
 				middleware.RateLimit(d.Cache, "login", 15, 5*time.Minute, d.Config),
 				middleware.RateLimitEmail(d.Cache, "login", 10, 5*time.Minute),
 			).Post("/login", d.AuthHandler.ParticipantLogin)
+			ar.With(
+				middleware.RateLimit(d.Cache, "otp_send", 10, 5*time.Minute, d.Config),
+				middleware.RateLimitEmail(d.Cache, "otp_send", 5, 5*time.Minute),
+			).Post("/forgot-password", d.AuthHandler.ForgotPassword)
+			ar.With(
+				middleware.RateLimit(d.Cache, "otp_verify", 15, 5*time.Minute, d.Config),
+				middleware.RateLimitEmail(d.Cache, "otp_verify", 10, 5*time.Minute),
+			).Post("/reset-password", d.AuthHandler.ResetPassword)
 			ar.With(middleware.RateLimit(d.Cache, "refresh", 30, time.Minute, d.Config)).Post("/refresh", d.AuthHandler.Refresh)
 			ar.With(middleware.OptionalParticipant(d.Config)).Post("/logout", d.AuthHandler.Logout)
 
@@ -121,6 +129,7 @@ func NewRouter(d Dependencies) http.Handler {
 			rr.Post("/", d.Registration.SubmitRegistration)
 			rr.Get("/me", d.Registration.GetMyRegistrations)
 			rr.Get("/{id}", d.Registration.GetRegistration)
+			rr.Post("/{id}/willingness", d.Registration.RespondWillingness)
 			rr.Get("/{id}/pdf", d.Registration.DownloadConfirmationPDF)
 			rr.Get("/{id}/submissions", d.Registration.ListSubmissions)
 			rr.Put("/{id}/submissions", d.Registration.UpsertSubmission)
@@ -175,12 +184,14 @@ func NewRouter(d Dependencies) http.Handler {
 					fin.Post("/payments/{order_id}/reconcile", d.Admin.ReconcilePayment)
 				})
 
-				// Dedicated Pricing Tiers & Prizes endpoints (Super Admin, Event Manager, Finance Manager)
+				// Dedicated Pricing Tiers, Prizes & Payment Access Gate endpoints (Super Admin, Event Manager, Finance Manager)
 				prot.With(middleware.RequireAdminRole(
 					models.RoleSuperAdmin, models.RoleEventManager, models.RoleFinanceManager,
 				)).Group(func(pricing chi.Router) {
 					pricing.Put("/event-tiers", d.Admin.UpdateEventTiers)
 					pricing.Put("/event-prizes", d.Admin.UpdateEventPrizes)
+					pricing.Post("/registrations/{id}/payment-access", d.Admin.UpdatePaymentAccess)
+					pricing.Post("/registrations/bulk-payment-access", d.Admin.BulkUpdatePaymentAccess)
 				})
 
 				// Event configuration, timeline, challenges, categories, submissions, inquiries & notifications restricted to Super Admin & Event Manager

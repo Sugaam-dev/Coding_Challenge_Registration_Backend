@@ -32,6 +32,14 @@ const (
 	TplRound1Reminder           TemplateKey = "round1_reminder"
 	TplShortlistingAnnouncement TemplateKey = "shortlisting_announcement"
 	TplFinaleInvitation         TemplateKey = "finale_invitation"
+	TplPasswordChanged          TemplateKey = "password_changed"
+	TplApplicationSubmitted     TemplateKey = "application_submitted"
+	TplPaymentWillingnessCheck  TemplateKey = "payment_willingness_check"
+	TplPaymentUnlocked          TemplateKey = "payment_unlocked"
+	TplPaymentExpired           TemplateKey = "payment_expired"
+	TplSubmissionReceived       TemplateKey = "submission_received"
+	TplAdminInquiryAlert        TemplateKey = "admin_inquiry_alert"
+	TplAdminFinanceAlert        TemplateKey = "admin_finance_alert"
 )
 
 type SendResult struct {
@@ -46,7 +54,7 @@ type emailJob struct {
 	textBody       string
 	htmlBody       string
 	key            TemplateKey
-	isHighPriority bool
+	priority       int // 1 = critical (OTP/security/finance alert), 2 = transactional, 3 = bulk/lifecycle
 }
 
 type Service struct {
@@ -54,9 +62,23 @@ type Service struct {
 	cfg            *config.Config
 	logger         *slog.Logger
 	highPriorityCh chan emailJob
-	stdPriorityCh  chan emailJob
+	txPriorityCh   chan emailJob
+	bulkPriorityCh chan emailJob
+	stopCh         chan struct{}
 	wg             sync.WaitGroup
 	closeOnce      sync.Once
+}
+
+func classifyTemplatePriority(key TemplateKey) int {
+	switch key {
+	case TplOTPVerification, TplPasswordChanged, TplAdminFinanceAlert:
+		return 1 // Tier 1: Critical real-time (OTP / security / finance alerts)
+	case TplPaymentSuccessful, TplRegistrationConfirmed, TplPaymentUnlocked, TplPaymentFailed,
+		TplApplicationSubmitted, TplSubmissionReceived, TplAdminInquiryAlert:
+		return 2 // Tier 2: Transactional receipts & direct user status changes
+	default:
+		return 3 // Tier 3: Bulk invitations, reminders, and lifecycle outreach
+	}
 }
 
 func NewService(pool *pgxpool.Pool, cfg *config.Config, logger *slog.Logger) *Service {
@@ -64,30 +86,38 @@ func NewService(pool *pgxpool.Pool, cfg *config.Config, logger *slog.Logger) *Se
 		pool:           pool,
 		cfg:            cfg,
 		logger:         logger,
-		highPriorityCh: make(chan emailJob, 256),
-		stdPriorityCh:  make(chan emailJob, 1024),
+		highPriorityCh: make(chan emailJob, 512),
+		txPriorityCh:   make(chan emailJob, 1024),
+		bulkPriorityCh: make(chan emailJob, 4096),
+		stopCh:         make(chan struct{}),
 	}
 
-	// Dedicated high-priority workers ensure OTPs are never blocked behind bulk/standard emails.
+	// Tier 1: 3 dedicated high-priority workers ensure OTPs & security alerts never wait behind payments or bulk blasts.
 	for i := 0; i < 3; i++ {
 		s.wg.Add(1)
-		go s.runWorker(s.highPriorityCh, true)
+		go s.runWorker(s.highPriorityCh, 1, 0)
 	}
+	// Tier 2: 2 transactional workers for receipts, confirmations, and payment unlocks.
 	for i := 0; i < 2; i++ {
 		s.wg.Add(1)
-		go s.runWorker(s.stdPriorityCh, false)
+		go s.runWorker(s.txPriorityCh, 2, 0)
 	}
+	// Tier 3: 1 paced worker (~6 emails/sec) prevents bulk blasts from hitting free-tier SMTP burst limits.
+	s.wg.Add(1)
+	go s.runWorker(s.bulkPriorityCh, 3, 150*time.Millisecond)
 	return s
 }
 
 func (s *Service) QueueStats() (highDepth int, stdDepth int) {
-	return len(s.highPriorityCh), len(s.stdPriorityCh)
+	return len(s.highPriorityCh), len(s.txPriorityCh) + len(s.bulkPriorityCh)
 }
 
 func (s *Service) Close() {
 	s.closeOnce.Do(func() {
+		close(s.stopCh)
 		close(s.highPriorityCh)
-		close(s.stdPriorityCh)
+		close(s.txPriorityCh)
+		close(s.bulkPriorityCh)
 		done := make(chan struct{})
 		go func() {
 			s.wg.Wait()
@@ -95,31 +125,43 @@ func (s *Service) Close() {
 		}()
 		select {
 		case <-done:
-		case <-time.After(10 * time.Second):
+		case <-time.After(15 * time.Second):
 			s.logger.Warn("notification worker shutdown timed out with pending jobs")
 		}
 	})
 }
 
-func (s *Service) runWorker(ch <-chan emailJob, highPriority bool) {
+func (s *Service) runWorker(ch <-chan emailJob, tier int, pacing time.Duration) {
 	defer s.wg.Done()
 	for job := range ch {
-		s.deliverSMTPJob(job, highPriority)
+		s.deliverSMTPJob(job, tier)
+		if pacing > 0 {
+			time.Sleep(pacing)
+		}
 	}
 }
 
-func (s *Service) deliverSMTPJob(job emailJob, highPriority bool) {
-	maxAttempts := 2
-	if !highPriority {
-		maxAttempts = 1
+func (s *Service) deliverSMTPJob(job emailJob, tier int) {
+	maxAttempts := 1
+	switch tier {
+	case 1:
+		maxAttempts = 3
+	case 2:
+		maxAttempts = 2
+	case 3:
+		maxAttempts = 2
 	}
 
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		if err := s.sendSMTPWithTimeout(job.recipient, job.subject, job.textBody, job.htmlBody, 5*time.Second); err != nil {
+		if err := s.sendSMTPWithTimeout(job.recipient, job.subject, job.textBody, job.htmlBody, 6*time.Second); err != nil {
 			lastErr = err
 			if attempt < maxAttempts {
-				time.Sleep(250 * time.Millisecond)
+				backoff := time.Duration(attempt) * 350 * time.Millisecond
+				if tier == 3 {
+					backoff = 750 * time.Millisecond
+				}
+				time.Sleep(backoff)
 			}
 			continue
 		}
@@ -132,7 +174,7 @@ func (s *Service) deliverSMTPJob(job emailJob, highPriority bool) {
 
 	if lastErr != nil {
 		msg := lastErr.Error()
-		s.logger.Error("smtp send failed", "template", job.key, "recipient", job.recipient, "priority", highPriority, "error", lastErr)
+		s.logger.Error("smtp send failed", "template", job.key, "recipient", job.recipient, "tier", tier, "error", lastErr)
 		if job.notificationID != uuid.Nil {
 			_, _ = s.pool.Exec(ctx, `
 				UPDATE notifications SET delivery_status = 'FAILED', error_message = $2 WHERE id = $1
@@ -172,7 +214,7 @@ func (s *Service) SendTemplate(ctx context.Context, recipientEmail, recipientNam
 			s.logger.Error("failed to persist queued notification", "error", err)
 		}
 
-		isHigh := key == TplOTPVerification
+		tier := classifyTemplatePriority(key)
 		job := emailJob{
 			notificationID: notifID,
 			recipient:      cleanEmail,
@@ -180,26 +222,40 @@ func (s *Service) SendTemplate(ctx context.Context, recipientEmail, recipientNam
 			textBody:       textBody,
 			htmlBody:       htmlBody,
 			key:            key,
-			isHighPriority: isHigh,
+			priority:       tier,
 		}
 
-		if isHigh {
+		switch tier {
+		case 1:
 			select {
 			case s.highPriorityCh <- job:
 				return SendResult{Provider: "smtp", DeliveryStatus: "QUEUED"}
 			default:
-				// Fallback to immediate goroutine if high-priority buffer is full so OTP is never delayed.
-				go s.deliverSMTPJob(job, true)
+				go s.deliverSMTPJob(job, 1)
 				return SendResult{Provider: "smtp", DeliveryStatus: "QUEUED"}
 			}
-		}
-
-		select {
-		case s.stdPriorityCh <- job:
-			return SendResult{Provider: "smtp", DeliveryStatus: "QUEUED"}
+		case 2:
+			select {
+			case s.txPriorityCh <- job:
+				return SendResult{Provider: "smtp", DeliveryStatus: "QUEUED"}
+			default:
+				go s.deliverSMTPJob(job, 2)
+				return SendResult{Provider: "smtp", DeliveryStatus: "QUEUED"}
+			}
 		default:
-			go s.deliverSMTPJob(job, false)
-			return SendResult{Provider: "smtp", DeliveryStatus: "QUEUED"}
+			select {
+			case s.bulkPriorityCh <- job:
+				return SendResult{Provider: "smtp", DeliveryStatus: "QUEUED"}
+			default:
+				// Enqueue asynchronously into bulk channel to avoid slamming SMTP with unbounded goroutines.
+				go func(j emailJob) {
+					select {
+					case s.bulkPriorityCh <- j:
+					case <-s.stopCh:
+					}
+				}(job)
+				return SendResult{Provider: "smtp", DeliveryStatus: "QUEUED"}
+			}
 		}
 	}
 

@@ -211,6 +211,76 @@ func (h *AuthHandler) VerifyOTP(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (h *AuthHandler) ForgotPassword(w http.ResponseWriter, r *http.Request) {
+	var req sendOTPRequest
+	if err := httputil.DecodeJSONLenient(r, &req); err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid request body.")
+		return
+	}
+	res, _, err := h.authSvc.RequestPasswordReset(r.Context(), req.Email, httputil.ClientIP(r))
+	if err != nil {
+		switch {
+		case errors.Is(err, services.ErrInvalidEmail):
+			httputil.Error(w, http.StatusBadRequest, "INVALID_EMAIL", "Please provide a valid email address.")
+		case errors.Is(err, services.ErrOTPCooldown):
+			httputil.Error(w, http.StatusTooManyRequests, "OTP_COOLDOWN", err.Error())
+		default:
+			httputil.Error(w, http.StatusInternalServerError, "RESET_ERROR", "Unable to process password reset request.")
+		}
+		return
+	}
+	_ = auth.SetOTPContextCookie(w, h.cfg, req.Email, "reset")
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{
+		"verification_required": true,
+		"message":               "If an account exists for that email, a 6-digit reset code has been sent.",
+		"masked_email":          auth.MaskEmail(req.Email),
+		"delivery_status":       res.DeliveryStatus,
+		"cooldown_seconds":      res.CooldownSecs,
+		"dev_otp":               res.DevOTP,
+	})
+}
+
+func (h *AuthHandler) ResetPassword(w http.ResponseWriter, r *http.Request) {
+	var req verifyOTPRequest
+	if err := httputil.DecodeJSONLenient(r, &req); err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid request body.")
+		return
+	}
+	verifyEmail := req.Email
+	if otpCtx, ok := auth.ReadOTPContextCookie(r, h.cfg); ok {
+		if strings.TrimSpace(verifyEmail) != "" && strings.ToLower(strings.TrimSpace(verifyEmail)) != otpCtx.Email {
+			httputil.Error(w, http.StatusBadRequest, "EMAIL_MISMATCH", "Verification email does not match the active reset session.")
+			return
+		}
+		verifyEmail = otpCtx.Email
+	}
+	user, tokens, err := h.authSvc.ResetParticipantPassword(r.Context(), verifyEmail, req.OTP, req.Password, httputil.ClientIP(r), r.UserAgent())
+	if err != nil {
+		switch {
+		case errors.Is(err, services.ErrInvalidEmail):
+			httputil.Error(w, http.StatusBadRequest, "INVALID_EMAIL", "Please provide a valid email address.")
+		case errors.Is(err, services.ErrWeakPassword):
+			httputil.Error(w, http.StatusBadRequest, "WEAK_PASSWORD", err.Error())
+		case errors.Is(err, services.ErrOTPMaxAttempts):
+			httputil.Error(w, http.StatusTooManyRequests, "OTP_MAX_ATTEMPTS", err.Error())
+		case errors.Is(err, services.ErrOTPInvalid):
+			httputil.Error(w, http.StatusUnauthorized, "OTP_INVALID", err.Error())
+		case errors.Is(err, services.ErrInvalidCredentials):
+			httputil.Error(w, http.StatusBadRequest, "ACCOUNT_NOT_FOUND", "No registered account found for this email.")
+		default:
+			httputil.Error(w, http.StatusInternalServerError, "RESET_ERROR", "Unable to reset password.")
+		}
+		return
+	}
+	auth.ClearOTPContextCookie(w, h.cfg)
+	auth.SetAuthCookies(w, h.cfg, auth.ActorParticipant, tokens.AccessToken, tokens.RefreshToken)
+	_, _ = auth.IssueCSRFCookie(w, h.cfg)
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{
+		"user":       user,
+		"session_id": tokens.SessionID,
+	})
+}
+
 // ParticipantLogin authenticates with email + password when password is provided, or falls back to OTP flow.
 func (h *AuthHandler) ParticipantLogin(w http.ResponseWriter, r *http.Request) {
 	var req verifyOTPRequest

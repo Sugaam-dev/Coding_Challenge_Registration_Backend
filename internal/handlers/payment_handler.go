@@ -51,6 +51,10 @@ func (h *PaymentHandler) CreateOrder(w http.ResponseWriter, r *http.Request) {
 			httputil.Error(w, http.StatusNotFound, "NOT_FOUND", err.Error())
 		case errors.Is(err, services.ErrPaymentForbidden):
 			httputil.Error(w, http.StatusForbidden, "FORBIDDEN", err.Error())
+		case errors.Is(err, services.ErrPaymentNotUnlocked):
+			httputil.Error(w, http.StatusForbidden, "PAYMENT_NOT_UNLOCKED", err.Error())
+		case errors.Is(err, services.ErrPaymentWindowExpired):
+			httputil.Error(w, http.StatusBadRequest, "PAYMENT_WINDOW_EXPIRED", err.Error())
 		case errors.Is(err, services.ErrAlreadyConfirmed):
 			httputil.Error(w, http.StatusConflict, "ALREADY_CONFIRMED", err.Error())
 		case errors.Is(err, services.ErrPendingPaymentExists):

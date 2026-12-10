@@ -185,20 +185,6 @@ func (s *AuthService) sendParticipantOTPInternal(ctx context.Context, rawEmail, 
 		return nil, err
 	}
 
-	// Upsert participant user record if fullName was supplied during register flow.
-	if strings.TrimSpace(fullName) != "" {
-		_, err = tx.Exec(ctx, `
-			INSERT INTO users (email, full_name)
-			VALUES ($1, $2)
-			ON CONFLICT (email) DO UPDATE SET
-				full_name = COALESCE(NULLIF(EXCLUDED.full_name, ''), users.full_name),
-				updated_at = NOW()
-		`, email, strings.TrimSpace(fullName))
-		if err != nil {
-			return nil, err
-		}
-	}
-
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
@@ -409,6 +395,144 @@ func (s *AuthService) RegisterParticipantWithPassword(ctx context.Context, rawEm
 	}
 
 	return s.sendParticipantOTPInternal(ctx, email, trimmedName, ip, &pendingObj)
+}
+
+// RequestPasswordReset sends a 6-digit OTP to an existing participant's email for password reset.
+// Does not create a new user account if the email is not registered.
+func (s *AuthService) RequestPasswordReset(ctx context.Context, rawEmail, ip string) (*SendOTPResult, bool, error) {
+	email, err := NormalizeEmail(rawEmail)
+	if err != nil {
+		return nil, false, ErrInvalidEmail
+	}
+	var existingID uuid.UUID
+	var dbName *string
+	err = s.pool.QueryRow(ctx, "SELECT id, full_name FROM users WHERE LOWER(email) = $1", email).Scan(&existingID, &dbName)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return &SendOTPResult{DeliveryStatus: "QUEUED", CooldownSecs: s.cfg.OTPResendCooldownSecs}, false, nil
+		}
+		return nil, false, err
+	}
+	name := ""
+	if dbName != nil {
+		name = *dbName
+	}
+	res, err := s.sendParticipantOTPInternal(ctx, email, name, ip, nil)
+	if err != nil {
+		return nil, true, err
+	}
+	return res, true, nil
+}
+
+// ResetParticipantPassword verifies the OTP, sets a new Argon2id password hash, revokes older sessions,
+// and signs the participant in with a fresh session.
+func (s *AuthService) ResetParticipantPassword(ctx context.Context, rawEmail, otpCode, newPassword, ip, ua string) (*models.User, *AuthTokens, error) {
+	email, err := NormalizeEmail(rawEmail)
+	if err != nil {
+		return nil, nil, ErrInvalidEmail
+	}
+	if len(newPassword) < 8 || len(newPassword) > 128 {
+		return nil, nil, ErrWeakPassword
+	}
+	otpCode = strings.TrimSpace(otpCode)
+	if len(otpCode) != 6 {
+		return nil, nil, ErrOTPInvalid
+	}
+
+	pwHash, err := auth.HashPassword(newPassword)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var otpID uuid.UUID
+	var expectedHash string
+	var attempts, maxAttempts int
+	var expiresAt time.Time
+	err = tx.QueryRow(ctx, `
+		SELECT id, otp_hash, attempts, max_attempts, expires_at
+		FROM otp_verifications
+		WHERE LOWER(email) = $1 AND purpose = 'participant_login' AND consumed_at IS NULL
+		ORDER BY created_at DESC
+		LIMIT 1
+		FOR UPDATE
+	`, email).Scan(&otpID, &expectedHash, &attempts, &maxAttempts, &expiresAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil, ErrOTPInvalid
+		}
+		return nil, nil, err
+	}
+	if time.Now().UTC().After(expiresAt) {
+		_, _ = tx.Exec(ctx, "UPDATE otp_verifications SET consumed_at = NOW() WHERE id = $1", otpID)
+		_ = tx.Commit(ctx)
+		return nil, nil, ErrOTPInvalid
+	}
+	if attempts >= maxAttempts {
+		return nil, nil, ErrOTPMaxAttempts
+	}
+
+	providedHash := auth.HashToken(email + ":" + otpCode)
+	if providedHash != expectedHash {
+		_, _ = tx.Exec(ctx, "UPDATE otp_verifications SET attempts = attempts + 1 WHERE id = $1", otpID)
+		_ = tx.Commit(ctx)
+		if attempts+1 >= maxAttempts {
+			return nil, nil, ErrOTPMaxAttempts
+		}
+		return nil, nil, ErrOTPInvalid
+	}
+
+	_, err = tx.Exec(ctx, "UPDATE otp_verifications SET consumed_at = NOW() WHERE id = $1", otpID)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var user models.User
+	var dbName, dbPhone *string
+	err = tx.QueryRow(ctx, `
+		UPDATE users
+		SET password_hash = $2,
+			email_verified = TRUE,
+			updated_at = NOW()
+		WHERE LOWER(email) = $1
+		RETURNING id, email, full_name, phone, email_verified, created_at, updated_at
+	`, email, pwHash).Scan(
+		&user.ID, &user.Email, &dbName, &dbPhone, &user.EmailVerified, &user.CreatedAt, &user.UpdatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil, ErrInvalidCredentials
+		}
+		return nil, nil, err
+	}
+	if dbName != nil {
+		user.FullName = *dbName
+	}
+	if dbPhone != nil {
+		user.Phone = *dbPhone
+	}
+
+	// Revoke old sessions on password reset before issuing fresh session.
+	_, _ = tx.Exec(ctx, "UPDATE user_sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL", user.ID)
+
+	tokens, err := s.createParticipantSessionTx(ctx, tx, user.ID, user.Email, uuid.New(), ip, ua)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, nil, err
+	}
+
+	s.audit.Log(ctx, "user", &user.ID, user.Email, "participant_password_reset", "user", user.ID.String(), map[string]string{"method": "email_otp"}, ip, ua)
+	if s.notif != nil {
+		_ = s.notif.SendTemplate(ctx, user.Email, user.FullName, notifications.TplPasswordChanged, nil)
+	}
+	return &user, tokens, nil
 }
 
 // LoginParticipantWithPassword authenticates a participant using email and password.

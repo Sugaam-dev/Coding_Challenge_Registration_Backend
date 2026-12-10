@@ -13,17 +13,23 @@ import (
 )
 
 type RegistrationHandler struct {
-	regSvc   *services.RegistrationService
-	eventSvc *services.EventService
-	subSvc   *services.SubmissionService
+	regSvc       *services.RegistrationService
+	eventSvc     *services.EventService
+	subSvc       *services.SubmissionService
+	analyticsSvc *services.AnalyticsService
 }
 
-func NewRegistrationHandler(regSvc *services.RegistrationService, eventSvc *services.EventService, subSvc ...*services.SubmissionService) *RegistrationHandler {
-	var ss *services.SubmissionService
-	if len(subSvc) > 0 {
-		ss = subSvc[0]
+func NewRegistrationHandler(regSvc *services.RegistrationService, eventSvc *services.EventService, deps ...interface{}) *RegistrationHandler {
+	h := &RegistrationHandler{regSvc: regSvc, eventSvc: eventSvc}
+	for _, d := range deps {
+		switch v := d.(type) {
+		case *services.SubmissionService:
+			h.subSvc = v
+		case *services.AnalyticsService:
+			h.analyticsSvc = v
+		}
 	}
-	return &RegistrationHandler{regSvc: regSvc, eventSvc: eventSvc, subSvc: ss}
+	return h
 }
 
 func (h *RegistrationHandler) SaveDraft(w http.ResponseWriter, r *http.Request) {
@@ -178,14 +184,14 @@ func (h *RegistrationHandler) DownloadConfirmationPDF(w http.ResponseWriter, r *
 		return
 	}
 
-	pdfBytes, err := services.GenerateRegistrationPDF(ev, reg)
+	pdfBytes, err := services.GenerateRegistrationPDF(ev, reg, h.regSvc.Config())
 	if err != nil {
 		httputil.Error(w, http.StatusInternalServerError, "PDF_ERROR", "Failed to generate confirmation PDF.")
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/pdf")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s-confirmation.pdf"`, reg.RegistrationCode))
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="PMRG-Invoice-%s.pdf"`, reg.RegistrationCode))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(pdfBytes)
 }
@@ -245,4 +251,46 @@ func (h *RegistrationHandler) UpsertSubmission(w http.ResponseWriter, r *http.Re
 		return
 	}
 	httputil.JSON(w, http.StatusOK, map[string]interface{}{"submission": sub})
+}
+
+type respondWillingnessRequest struct {
+	Willing string `json:"willing"`
+	Note    string `json:"note"`
+}
+
+func (h *RegistrationHandler) RespondWillingness(w http.ResponseWriter, r *http.Request) {
+	claims, ok := middleware.GetClaims(r.Context())
+	if !ok {
+		httputil.Error(w, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required.")
+		return
+	}
+	regID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_ID", "Invalid registration ID.")
+		return
+	}
+	var req respondWillingnessRequest
+	if err := httputil.DecodeJSON(r, &req); err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid willingness response payload.")
+		return
+	}
+	reg, err := h.regSvc.RespondWillingness(r.Context(), regID, claims.Email, req.Willing, req.Note, httputil.ClientIP(r), r.UserAgent())
+	if err != nil {
+		var valErr *services.ValidationError
+		switch {
+		case errors.As(err, &valErr):
+			httputil.Error(w, http.StatusUnprocessableEntity, "VALIDATION_ERROR", "Invalid willingness response.", valErr.Fields)
+		case errors.Is(err, services.ErrRegistrationNotFound):
+			httputil.Error(w, http.StatusNotFound, "NOT_FOUND", err.Error())
+		case errors.Is(err, services.ErrPaymentForbidden):
+			httputil.Error(w, http.StatusForbidden, "FORBIDDEN", err.Error())
+		default:
+			httputil.Error(w, http.StatusBadRequest, "WILLINGNESS_ERROR", err.Error())
+		}
+		return
+	}
+	if h.analyticsSvc != nil {
+		h.analyticsSvc.InvalidateOverviewCache(r.Context())
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"registration": reg})
 }

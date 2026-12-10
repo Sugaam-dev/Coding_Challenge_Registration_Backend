@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"regexp"
 	"strings"
 	"time"
@@ -63,9 +64,9 @@ func (s *EventService) GetPrimaryEvent(ctx context.Context) (*models.Event, erro
 	var e models.Event
 	err := s.pool.QueryRow(ctx, `
 		SELECT id, slug, name, organiser, tagline, description,
-		       is_registration_open, registration_capacity, registration_deadline,
+		       is_registration_open, payment_approval_required, registration_capacity, registration_deadline,
 		       event_start_date, finale_date, finale_venue,
-		       solo_fee_inr, team2_fee_inr, team4_fee_inr,
+		       solo_fee_inr, team2_fee_inr, team4_fee_inr, gst_rate_percent,
 		       registration_tiers_json, timeline_json,
 		       prize_pool_total_inr, prize_pool_confirmed,
 		       prizes_json, faqs_json, contact_email, contact_phone,
@@ -76,9 +77,9 @@ func (s *EventService) GetPrimaryEvent(ctx context.Context) (*models.Event, erro
 		LIMIT 1
 	`).Scan(
 		&e.ID, &e.Slug, &e.Name, &e.Organiser, &e.Tagline, &e.Description,
-		&e.IsRegistrationOpen, &e.RegistrationCapacity, &e.RegistrationDeadline,
+		&e.IsRegistrationOpen, &e.PaymentApprovalRequired, &e.RegistrationCapacity, &e.RegistrationDeadline,
 		&e.EventStartDate, &e.FinaleDate, &e.FinaleVenue,
-		&e.SoloFeeINR, &e.Team2FeeINR, &e.Team4FeeINR,
+		&e.SoloFeeINR, &e.Team2FeeINR, &e.Team4FeeINR, &e.GSTRatePercent,
 		&e.RegistrationTiers, &e.Timeline,
 		&e.PrizePoolTotalINR, &e.PrizePoolConfirmed,
 		&e.Prizes, &e.FAQs, &e.ContactEmail, &e.ContactPhone,
@@ -99,23 +100,73 @@ func (s *EventService) GetPrimaryEvent(ctx context.Context) (*models.Event, erro
 	return &e, nil
 }
 
-// ResolveRegistrationTierFees returns team_size, initial_fee_inr, and selection_fee_inr for an active tier.
-func ResolveRegistrationTierFees(ev *models.Event, regType string) (int, int, int, bool) {
-	if ev == nil {
-		return 0, 0, 0, false
+// CalculateGST returns rounded GST and GST-inclusive total in INR for a given base fee and GST rate %.
+func CalculateGST(baseINR, gstRate int) (gstINR, totalINR int) {
+	if baseINR <= 0 {
+		return 0, 0
 	}
+	if gstRate <= 0 {
+		return 0, baseINR
+	}
+	gstINR = int(math.Round(float64(baseINR) * float64(gstRate) / 100.0))
+	return gstINR, baseINR + gstINR
+}
+
+// SplitInclusiveGST extracts taxable base & GST components from an already GST-inclusive amount.
+func SplitInclusiveGST(totalINR, gstRate int) (baseINR, gstINR int) {
+	if totalINR <= 0 {
+		return 0, 0
+	}
+	if gstRate <= 0 {
+		return totalINR, 0
+	}
+	baseINR = int(math.Round(float64(totalINR) * 100.0 / float64(100+gstRate)))
+	gstINR = totalINR - baseINR
+	return baseINR, gstINR
+}
+
+// NormalizeTierWithGST computes authoritative GST & payable totals on a RegistrationTier from its Base Fee(s).
+func NormalizeTierWithGST(t *models.RegistrationTier, gstRate int) {
+	if t.InitialBaseFeeINR == 0 && t.SelectionBaseFeeINR == 0 && t.BaseFeeINR == 0 {
+		if t.InitialFeeINR > 0 {
+			t.InitialBaseFeeINR = t.InitialFeeINR
+		} else if t.FeeINR > 0 {
+			t.InitialBaseFeeINR = t.FeeINR
+		}
+		if t.SelectionFeeINR > 0 {
+			t.SelectionBaseFeeINR = t.SelectionFeeINR
+		}
+	}
+	t.InitialGSTINR, t.InitialFeeINR = CalculateGST(t.InitialBaseFeeINR, gstRate)
+	t.SelectionGSTINR, t.SelectionFeeINR = CalculateGST(t.SelectionBaseFeeINR, gstRate)
+	t.BaseFeeINR = t.InitialBaseFeeINR + t.SelectionBaseFeeINR
+	t.GSTAmountINR = t.InitialGSTINR + t.SelectionGSTINR
+	t.FeeINR = t.InitialFeeINR + t.SelectionFeeINR
+}
+
+// ResolveRegistrationTierBreakdown returns team_size, initial/selection base + GST + total INR, gstRate, and found.
+func ResolveRegistrationTierBreakdown(ev *models.Event, regType string) (teamSize, initBase, initGST, initTotal, selBase, selGST, selTotal, gstRate int, ok bool) {
+	if ev == nil {
+		return 0, 0, 0, 0, 0, 0, 0, 0, false
+	}
+	gstRate = ev.GSTRatePercent
 	if len(ev.RegistrationTiers) > 0 {
 		var tiers []models.RegistrationTier
 		if json.Unmarshal(ev.RegistrationTiers, &tiers) == nil && len(tiers) > 0 {
 			for _, t := range tiers {
 				if t.IsActive && strings.EqualFold(t.Code, regType) && t.TeamSize >= 1 {
-					initFee := t.InitialFeeINR
-					selFee := t.SelectionFeeINR
-					if initFee == 0 && selFee == 0 && t.FeeINR > 0 {
-						initFee = t.FeeINR
+					if t.InitialBaseFeeINR > 0 || t.SelectionBaseFeeINR > 0 || t.InitialGSTINR > 0 || t.SelectionGSTINR > 0 {
+						return t.TeamSize, t.InitialBaseFeeINR, t.InitialGSTINR, t.InitialFeeINR, t.SelectionBaseFeeINR, t.SelectionGSTINR, t.SelectionFeeINR, gstRate, true
 					}
-					if initFee >= 0 && selFee >= 0 {
-						return t.TeamSize, initFee, selFee, true
+					initF := t.InitialFeeINR
+					selF := t.SelectionFeeINR
+					if initF == 0 && selF == 0 && t.FeeINR > 0 {
+						initF = t.FeeINR
+					}
+					if initF >= 0 && selF >= 0 {
+						ib, ig := SplitInclusiveGST(initF, gstRate)
+						sb, sg := SplitInclusiveGST(selF, gstRate)
+						return t.TeamSize, ib, ig, initF, sb, sg, selF, gstRate, true
 					}
 				}
 			}
@@ -123,14 +174,23 @@ func ResolveRegistrationTierFees(ev *models.Event, regType string) (int, int, in
 	}
 	switch regType {
 	case "solo":
-		return 1, ev.SoloFeeINR, 0, true
+		ib, ig := SplitInclusiveGST(ev.SoloFeeINR, gstRate)
+		return 1, ib, ig, ev.SoloFeeINR, 0, 0, 0, gstRate, true
 	case "team_2":
-		return 2, ev.Team2FeeINR, 0, true
+		ib, ig := SplitInclusiveGST(ev.Team2FeeINR, gstRate)
+		return 2, ib, ig, ev.Team2FeeINR, 0, 0, 0, gstRate, true
 	case "team_4":
-		return 4, ev.Team4FeeINR, 0, true
+		ib, ig := SplitInclusiveGST(ev.Team4FeeINR, gstRate)
+		return 4, ib, ig, ev.Team4FeeINR, 0, 0, 0, gstRate, true
 	default:
-		return 0, 0, 0, false
+		return 0, 0, 0, 0, 0, 0, 0, gstRate, false
 	}
+}
+
+// ResolveRegistrationTierFees returns team_size, initial_fee_inr, and selection_fee_inr for an active tier.
+func ResolveRegistrationTierFees(ev *models.Event, regType string) (int, int, int, bool) {
+	ts, _, _, initTotal, _, _, selTotal, _, ok := ResolveRegistrationTierBreakdown(ev, regType)
+	return ts, initTotal, selTotal, ok
 }
 
 func ResolveRegistrationTier(ev *models.Event, regType string) (int, int, bool) {
@@ -208,11 +268,12 @@ func (s *EventService) GetChallengeBySlug(ctx context.Context, slug string) (*mo
 }
 
 type UpdateEventConfigInput struct {
-	Name                 *string          `json:"name"`
-	Tagline              *string          `json:"tagline"`
-	Description          *string          `json:"description"`
-	IsRegistrationOpen   *bool            `json:"is_registration_open"`
-	RegistrationCapacity *int             `json:"registration_capacity"`
+	Name                    *string          `json:"name"`
+	Tagline                 *string          `json:"tagline"`
+	Description             *string          `json:"description"`
+	IsRegistrationOpen      *bool            `json:"is_registration_open"`
+	PaymentApprovalRequired *bool            `json:"payment_approval_required"`
+	RegistrationCapacity    *int             `json:"registration_capacity"`
 	RegistrationDeadline *string          `json:"registration_deadline"`
 	EventStartDate       *string          `json:"event_start_date"`
 	FinaleDate           *string          `json:"finale_date"`
@@ -220,6 +281,7 @@ type UpdateEventConfigInput struct {
 	SoloFeeINR           *int             `json:"solo_fee_inr"`
 	Team2FeeINR          *int             `json:"team2_fee_inr"`
 	Team4FeeINR          *int             `json:"team4_fee_inr"`
+	GSTRatePercent       *int             `json:"gst_rate_percent"`
 	RegistrationTiers    *json.RawMessage `json:"registration_tiers"`
 	Timeline             *json.RawMessage `json:"timeline"`
 	PrizePoolTotalINR    *int             `json:"prize_pool_total_inr"`
@@ -248,6 +310,9 @@ func (s *EventService) UpdateEventConfig(ctx context.Context, eventID uuid.UUID,
 	if in.PrizePoolTotalINR != nil && *in.PrizePoolTotalINR < 0 {
 		return nil, errors.New("prize_pool_total_inr cannot be negative")
 	}
+	if in.GSTRatePercent != nil && (*in.GSTRatePercent < 0 || *in.GSTRatePercent > 28) {
+		return nil, errors.New("gst_rate_percent must be between 0 and 28")
+	}
 	if in.RegistrationCapacity != nil && *in.RegistrationCapacity <= 0 {
 		return nil, errors.New("registration_capacity must be greater than 0")
 	}
@@ -260,6 +325,13 @@ func (s *EventService) UpdateEventConfig(ctx context.Context, eventID uuid.UUID,
 				}
 			}
 		}
+	}
+
+	effectiveGST := 18
+	if in.GSTRatePercent != nil {
+		effectiveGST = *in.GSTRatePercent
+	} else {
+		_ = s.pool.QueryRow(ctx, "SELECT gst_rate_percent FROM events WHERE id = $1", eventID).Scan(&effectiveGST)
 	}
 
 	// Keep legacy fee columns synchronized if dynamic registration_tiers are provided.
@@ -275,14 +347,10 @@ func (s *EventService) UpdateEventConfig(ctx context.Context, eventID uuid.UUID,
 			if t.TeamSize < 1 || t.TeamSize > 20 {
 				return nil, errors.New("tier team_size must be between 1 and 20")
 			}
-			if t.InitialFeeINR < 0 || t.SelectionFeeINR < 0 || t.FeeINR < 0 {
+			if t.InitialBaseFeeINR < 0 || t.SelectionBaseFeeINR < 0 || t.InitialFeeINR < 0 || t.SelectionFeeINR < 0 || t.FeeINR < 0 {
 				return nil, errors.New("tier fees cannot be negative")
 			}
-			if t.InitialFeeINR > 0 || t.SelectionFeeINR > 0 {
-				tiers[i].FeeINR = t.InitialFeeINR + t.SelectionFeeINR
-			} else if t.FeeINR > 0 {
-				tiers[i].InitialFeeINR = t.FeeINR
-			}
+			NormalizeTierWithGST(&tiers[i], effectiveGST)
 			fee := tiers[i].FeeINR
 			switch t.Code {
 			case "solo":
@@ -305,6 +373,8 @@ func (s *EventService) UpdateEventConfig(ctx context.Context, eventID uuid.UUID,
 			tagline = COALESCE($3, tagline),
 			description = COALESCE($4, description),
 			is_registration_open = COALESCE($5, is_registration_open),
+			payment_approval_required = COALESCE($27, payment_approval_required),
+			gst_rate_percent = COALESCE($28, gst_rate_percent),
 			registration_capacity = COALESCE($6, registration_capacity),
 			registration_deadline = CASE WHEN $7::text IS NULL THEN registration_deadline WHEN $7::text = '' THEN NULL ELSE $7::timestamptz END,
 			event_start_date = CASE WHEN $8::text IS NULL THEN event_start_date WHEN $8::text = '' THEN NULL ELSE $8::timestamptz END,
@@ -333,7 +403,7 @@ func (s *EventService) UpdateEventConfig(ctx context.Context, eventID uuid.UUID,
 		in.SoloFeeINR, in.Team2FeeINR, in.Team4FeeINR, in.RegistrationTiers, in.Timeline,
 		in.PrizePoolTotalINR, in.PrizePoolConfirmed,
 		in.Prizes, in.FAQs, in.ContactEmail, in.ContactPhone, in.SocialLinks,
-		in.AnnouncementBanner, in.RefundPolicy, in.TermsVersion, in.PrivacyVersion)
+		in.AnnouncementBanner, in.RefundPolicy, in.TermsVersion, in.PrivacyVersion, in.PaymentApprovalRequired, in.GSTRatePercent)
 	if err != nil {
 		return nil, err
 	}
@@ -341,11 +411,23 @@ func (s *EventService) UpdateEventConfig(ctx context.Context, eventID uuid.UUID,
 	return s.GetPrimaryEvent(ctx)
 }
 
-// UpdateEventTiers updates only registration tiers & split-fee pricing for an event.
-func (s *EventService) UpdateEventTiers(ctx context.Context, eventID uuid.UUID, tiers []models.RegistrationTier) (*models.Event, error) {
+// UpdateEventTiers updates registration tiers & split-fee pricing with automatic backend GST calculation.
+func (s *EventService) UpdateEventTiers(ctx context.Context, eventID uuid.UUID, tiers []models.RegistrationTier, gstRateOpt ...*int) (*models.Event, error) {
 	if len(tiers) == 0 {
 		return nil, errors.New("at least one registration tier is required")
 	}
+	effectiveGST := 18
+	var explicitGST *int
+	if len(gstRateOpt) > 0 && gstRateOpt[0] != nil {
+		if *gstRateOpt[0] < 0 || *gstRateOpt[0] > 28 {
+			return nil, errors.New("gst_rate_percent must be between 0 and 28")
+		}
+		effectiveGST = *gstRateOpt[0]
+		explicitGST = gstRateOpt[0]
+	} else {
+		_ = s.pool.QueryRow(ctx, "SELECT gst_rate_percent FROM events WHERE id = $1", eventID).Scan(&effectiveGST)
+	}
+
 	seen := make(map[string]struct{}, len(tiers))
 	var soloFee, team2Fee, team4Fee *int
 	for i := range tiers {
@@ -361,14 +443,10 @@ func (s *EventService) UpdateEventTiers(ctx context.Context, eventID uuid.UUID, 
 		if tiers[i].TeamSize <= 0 {
 			return nil, errors.New("tier team_size must be at least 1")
 		}
-		if tiers[i].InitialFeeINR < 0 || tiers[i].SelectionFeeINR < 0 || tiers[i].FeeINR < 0 {
+		if tiers[i].InitialBaseFeeINR < 0 || tiers[i].SelectionBaseFeeINR < 0 || tiers[i].InitialFeeINR < 0 || tiers[i].SelectionFeeINR < 0 || tiers[i].FeeINR < 0 {
 			return nil, errors.New("tier fees cannot be negative")
 		}
-		if tiers[i].InitialFeeINR > 0 || tiers[i].SelectionFeeINR > 0 {
-			tiers[i].FeeINR = tiers[i].InitialFeeINR + tiers[i].SelectionFeeINR
-		} else if tiers[i].FeeINR > 0 {
-			tiers[i].InitialFeeINR = tiers[i].FeeINR
-		}
+		NormalizeTierWithGST(&tiers[i], effectiveGST)
 		fee := tiers[i].FeeINR
 		switch tiers[i].Code {
 		case "solo":
@@ -385,13 +463,14 @@ func (s *EventService) UpdateEventTiers(ctx context.Context, eventID uuid.UUID, 
 	}
 	_, err = s.pool.Exec(ctx, `
 		UPDATE events SET
+			gst_rate_percent = COALESCE($6, gst_rate_percent),
 			registration_tiers_json = $2,
 			solo_fee_inr = COALESCE($3, solo_fee_inr),
 			team2_fee_inr = COALESCE($4, team2_fee_inr),
 			team4_fee_inr = COALESCE($5, team4_fee_inr),
 			updated_at = NOW()
 		WHERE id = $1
-	`, eventID, raw, soloFee, team2Fee, team4Fee)
+	`, eventID, raw, soloFee, team2Fee, team4Fee, explicitGST)
 	if err != nil {
 		return nil, err
 	}

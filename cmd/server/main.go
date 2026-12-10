@@ -66,7 +66,7 @@ func main() {
 	regSvc := services.NewRegistrationService(pool, cfg, eventSvc, notifSvc, auditSvc, logger)
 	paySvc := services.NewPaymentService(pool, cfg, payProvider, regSvc, notifSvc, auditSvc, logger)
 	analyticsSvc := services.NewAnalyticsService(pool, cache)
-	adminSvc := services.NewAdminService(pool, regSvc)
+	adminSvc := services.NewAdminService(pool, regSvc, cfg, notifSvc, auditSvc)
 	subSvc := services.NewSubmissionService(pool, regSvc, notifSvc, auditSvc)
 
 	if err := authSvc.BootstrapAdmin(ctx); err != nil {
@@ -85,8 +85,8 @@ func main() {
 		Cache:        cache,
 		AuthService:  authSvc,
 		AuthHandler:  handlers.NewAuthHandler(authSvc, cfg),
-		Public:       handlers.NewPublicHandler(eventSvc),
-		Registration: handlers.NewRegistrationHandler(regSvc, eventSvc, subSvc),
+		Public:       handlers.NewPublicHandler(eventSvc, notifSvc, cfg.BootstrapAdminEmail),
+		Registration: handlers.NewRegistrationHandler(regSvc, eventSvc, subSvc, analyticsSvc),
 		Payment:      handlers.NewPaymentHandler(paySvc, regSvc),
 		Admin:        handlers.NewAdminHandler(adminSvc, analyticsSvc, regSvc, paySvc, eventSvc, notifSvc, auditSvc, subSvc),
 		Analytics:    handlers.NewAnalyticsHandler(analyticsSvc),
@@ -107,6 +107,28 @@ func main() {
 		IdleTimeout:       60 * time.Second,
 	}
 
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	defer bgCancel()
+	go func() {
+		ticker := time.NewTicker(15 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-bgCtx.Done():
+				return
+			case <-ticker.C:
+				expCtx, expCancel := context.WithTimeout(bgCtx, 30*time.Second)
+				if count, err := regSvc.ExpireOverduePaymentWindows(expCtx); err != nil {
+					logger.Warn("payment window expiry sweep failed", "error", err)
+				} else if count > 0 {
+					logger.Info("expired overdue payment windows", "count", count)
+					analyticsSvc.InvalidateOverviewCache(expCtx)
+				}
+				expCancel()
+			}
+		}
+	}()
+
 	go func() {
 		logger.Info("starting PMRG backend server", "port", cfg.Port, "env", cfg.AppEnv)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -119,6 +141,7 @@ func main() {
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
 
+	bgCancel()
 	logger.Info("shutting down gracefully...")
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer shutCancel()

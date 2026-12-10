@@ -48,11 +48,11 @@ func (s *SubmissionService) UpsertParticipantSubmission(ctx context.Context, reg
 	}
 	title := strings.TrimSpace(in.Title)
 	summary := strings.TrimSpace(in.Summary)
-	if title == "" || len(title) > 200 {
-		return nil, errors.New("submission title (1-200 chars) is required")
+	if len(title) < 3 || len(title) > 200 {
+		return nil, errors.New("submission title (3-200 chars) is required")
 	}
-	if summary == "" || len(summary) > 5000 {
-		return nil, errors.New("submission summary (1-5000 chars) is required")
+	if len(summary) < 20 || len(summary) > 5000 {
+		return nil, errors.New("submission summary (20-5000 chars) is required")
 	}
 	if !IsValidHTTPURL(in.PitchURL) || !IsValidHTTPURL(in.RepoURL) || !IsValidHTTPURL(in.DemoVideoURL) || !IsValidHTTPURL(in.LiveURL) {
 		return nil, errors.New("all submission URLs must be valid http:// or https:// links")
@@ -69,12 +69,13 @@ func (s *SubmissionService) UpsertParticipantSubmission(ctx context.Context, reg
 		return nil, ErrSubmissionForbidden
 	}
 
-	var regStatus, selStatus string
+	var regStatus, selStatus, leaderEmail, teamName, regCode string
 	var initFee, selFee, initPaid, selPaid int
 	err = s.pool.QueryRow(ctx, `
-		SELECT registration_status, selection_status, initial_fee_inr, selection_fee_inr, initial_paid_amount, selection_paid_amount
+		SELECT registration_status, selection_status, team_leader_email, COALESCE(team_name, ''), registration_code,
+		       initial_fee_inr, selection_fee_inr, initial_paid_amount, selection_paid_amount
 		FROM registrations WHERE id = $1
-	`, regID).Scan(&regStatus, &selStatus, &initFee, &selFee, &initPaid, &selPaid)
+	`, regID).Scan(&regStatus, &selStatus, &leaderEmail, &teamName, &regCode, &initFee, &selFee, &initPaid, &selPaid)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrRegistrationNotFound
@@ -124,6 +125,17 @@ func (s *SubmissionService) UpsertParticipantSubmission(ctx context.Context, reg
 	)
 	if err != nil {
 		return nil, err
+	}
+	if s.notif != nil && leaderEmail != "" {
+		name := teamName
+		if name == "" {
+			name = regCode
+		}
+		_ = s.notif.SendTemplate(ctx, leaderEmail, name, notifications.TplSubmissionReceived, map[string]string{
+			"round_number":      fmt.Sprintf("%d", in.RoundNumber),
+			"title":             title,
+			"registration_code": regCode,
+		})
 	}
 	return &sub, nil
 }

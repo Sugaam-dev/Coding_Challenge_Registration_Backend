@@ -184,16 +184,164 @@ func renderTemplate(key TemplateKey, name string, vars map[string]string, fronte
 
 	case TplFinaleInvitation:
 		msg := get("message", "Congratulations on advancing! Please view your Participant Dashboard for Round 3 Grand Finale details.")
-		subject = "Finale & Awards Invitation â€” PMRG Code for Society Challenge"
-		textBody = fmt.Sprintf("Hello %s,\n\n%s\n\nâ€” PMRG Solutions", name, msg)
+		subject = "Finale & Awards Invitation - All-India Innovation Code Challenge"
+		textBody = fmt.Sprintf("Hello %s,\n\n%s\n\n- PMRG Solutions", name, msg)
 		badge = "GRAND FINALE INVITATION"
 		badgeColor = "#10B981"
-		heading = "Congratulations â€” You're Invited to the Finale!"
+		heading = "Congratulations - You're Invited to the Finale!"
 		bodyHTML = fmt.Sprintf(`
 			<p style="margin:0 0 16px;color:#AAB4C8;font-size:15px;line-height:1.6;">Hello <strong style="color:#FFFFFF;">%s</strong>,</p>
 			<p style="margin:0 0 18px;color:#AAB4C8;font-size:15px;line-height:1.6;white-space:pre-line;">%s</p>`, esc(name), esc(msg))
 		ctaLabel = "View Finale Details"
 		ctaURL = baseURL + "/dashboard"
+
+	case TplPasswordChanged:
+		subject = "Security Alert: Your Password Was Updated - All-India Innovation Code Challenge"
+		textBody = fmt.Sprintf("Hello %s,\n\nYour account password was successfully reset. If you did not perform this action, contact support immediately.\n\n- PMRG Solutions", name)
+		badge = "SECURITY ALERT"
+		badgeColor = "#F59E0B"
+		heading = "Your Account Password Was Updated"
+		bodyHTML = fmt.Sprintf(`
+			<p style="margin:0 0 16px;color:#AAB4C8;font-size:15px;line-height:1.6;">Hello <strong style="color:#FFFFFF;">%s</strong>,</p>
+			<p style="margin:0 0 16px;color:#AAB4C8;font-size:15px;line-height:1.6;">Your All-India Innovation Code Challenge account password was just updated, and older sessions were signed out for your protection.</p>
+			<p style="margin:0;color:#8E9BB5;font-size:13px;">If this was not you, please reset your password immediately or reach out via our Contact page.</p>`, esc(name))
+		ctaLabel = "Open Dashboard"
+		ctaURL = baseURL + "/dashboard"
+
+	case TplApplicationSubmitted:
+		code := get("registration_code", "-")
+		ch := get("challenge", "Selected Track")
+		fee := get("initial_fee", "0")
+		subject = fmt.Sprintf("Application Received (%s) - All-India Innovation Code Challenge", code)
+		textBody = fmt.Sprintf("Hello %s,\n\nYour team application (%s) for %s has been submitted and is currently under organiser review. Once reviewed, payment confirmation (Rs.%s) will be unlocked in your Dashboard.\n\nTrack live status at %s/dashboard\n\n- PMRG Solutions", name, code, ch, fee, baseURL)
+		badge = "APPLICATION RECEIVED"
+		badgeColor = "#00D4FF"
+		heading = "Application Submitted for Review"
+		bodyHTML = fmt.Sprintf(`
+			<p style="margin:0 0 16px;color:#AAB4C8;font-size:15px;line-height:1.6;">Hello <strong style="color:#FFFFFF;">%s</strong>,</p>
+			<p style="margin:0 0 16px;color:#AAB4C8;font-size:15px;line-height:1.6;">Your application for <strong style="color:#FFFFFF;">%s</strong> (<strong style="color:#00D4FF;">%s</strong>) is submitted and under review.</p>
+			<p style="margin:0 0 12px;color:#AAB4C8;font-size:14px;">Please visit your Dashboard to confirm your fee readiness (₹%s) and track organiser approval updates.</p>`, esc(name), esc(ch), esc(code), esc(fee))
+		ctaLabel = "Track Application in Dashboard"
+		ctaURL = baseURL + "/dashboard"
+
+	case TplPaymentWillingnessCheck:
+		code := get("registration_code", "-")
+		fee := get("initial_fee", "0")
+		selFee := get("selection_fee", "0")
+		note := get("note", "")
+		subject = fmt.Sprintf("Cohort Seat Priority Invitation (%s) - All-India Innovation Code Challenge", code)
+		textBody = fmt.Sprintf("Hello %s,\n\nYour team (%s) passed initial screening for our upcoming Cohort! Please confirm your Seat Priority in your Dashboard for the upcoming payment window (Rs.%s incl. GST%s). Confirmed squads are unlocked ahead of the general waitlist. %s\n\nConfirm at %s/dashboard\n\n- PMRG Solutions",
+			name, code, fee,
+			func() string {
+				if selFee != "0" && selFee != "" {
+					return fmt.Sprintf(", plus Rs.%s if shortlisted for Round 2", selFee)
+				}
+				return ""
+			}(), note, baseURL)
+		badge = "COHORT SEAT PRIORITY"
+		badgeColor = "#00D4FF"
+		heading = "Confirm Your Cohort Seat Priority"
+		bodyHTML = fmt.Sprintf(`
+			<p style="margin:0 0 16px;color:#AAB4C8;font-size:15px;line-height:1.6;">Hello <strong style="color:#FFFFFF;">%s</strong>,</p>
+			<p style="margin:0 0 14px;color:#AAB4C8;font-size:15px;line-height:1.6;">Your application <strong style="color:#FFFFFF;">%s</strong> passed initial screening for our upcoming cohort! The Round 1 participation fee is <strong style="color:#00D4FF;">₹%s</strong> (inclusive of GST)%s.</p>
+			<p style="margin:0 0 14px;color:#AAB4C8;font-size:14px;">Log into your Dashboard and click <strong>Confirm Seat Priority</strong> so your squad is unlocked in this batch ahead of the waitlist.</p>
+			%s`, esc(name), esc(code), esc(fee),
+			func() string {
+				if selFee != "0" && selFee != "" {
+					return fmt.Sprintf(" (+ ₹%s only if shortlisted for Round 2)", esc(selFee))
+				}
+				return ""
+			}(),
+			func() string {
+				if note == "" {
+					return ""
+				}
+				return fmt.Sprintf(`<p style="margin:0;color:#8E9BB5;font-size:13px;">Organiser Note: %s</p>`, esc(note))
+			}())
+		ctaLabel = "Confirm Seat Priority"
+		ctaURL = baseURL + "/dashboard"
+
+	case TplPaymentUnlocked:
+		code := get("registration_code", "-")
+		fee := get("initial_fee", "0")
+		due := get("due_at", "the notified deadline")
+		note := get("note", "")
+		subject = fmt.Sprintf("Approved! Payment Pass Unlocked (%s) - All-India Innovation Code Challenge", code)
+		textBody = fmt.Sprintf("Hello %s,\n\nGreat news! Payment has been activated for %s. Please complete your registration fee of Rs.%s before %s in your Dashboard to confirm your seat and unlock Round 1. %s\n\nPay at %s/dashboard\n\n- PMRG Solutions", name, code, fee, due, note, baseURL)
+		badge = "PAYMENT ACTIVATED"
+		badgeColor = "#10B981"
+		heading = "Your Payment Pass Is Now Active"
+		bodyHTML = fmt.Sprintf(`
+			<p style="margin:0 0 16px;color:#AAB4C8;font-size:15px;line-height:1.6;">Hello <strong style="color:#FFFFFF;">%s</strong>,</p>
+			<p style="margin:0 0 14px;color:#AAB4C8;font-size:15px;line-height:1.6;">Your application <strong style="color:#00D4FF;">%s</strong> has been approved for payment. Complete <strong style="color:#FFFFFF;">₹%s</strong> before <strong style="color:#FFFFFF;">%s</strong> to confirm your seat and unlock Round 1.</p>
+			%s`, esc(name), esc(code), esc(fee), esc(due),
+			func() string {
+				if note == "" {
+					return ""
+				}
+				return fmt.Sprintf(`<p style="margin:0;color:#8E9BB5;font-size:13px;">Organiser Note: %s</p>`, esc(note))
+			}())
+		ctaLabel = "Complete Payment Now"
+		ctaURL = baseURL + "/dashboard"
+
+	case TplPaymentExpired:
+		code := get("registration_code", "-")
+		reason := get("reason", "The payment window expired before payment was completed (or was placed on hold).")
+		subject = fmt.Sprintf("Payment Window Closed (%s) - All-India Innovation Code Challenge", code)
+		textBody = fmt.Sprintf("Hello %s,\n\nUpdate regarding registration %s: %s\n\nIf you need assistance or a deadline extension, contact us at %s/contact\n\n- PMRG Solutions", name, code, reason, baseURL)
+		badge = "PAYMENT STATUS UPDATE"
+		badgeColor = "#F59E0B"
+		heading = "Payment Window Closed"
+		bodyHTML = fmt.Sprintf(`
+			<p style="margin:0 0 16px;color:#AAB4C8;font-size:15px;line-height:1.6;">Hello <strong style="color:#FFFFFF;">%s</strong>,</p>
+			<p style="margin:0 0 14px;color:#AAB4C8;font-size:15px;line-height:1.6;">For registration <strong style="color:#FFFFFF;">%s</strong>: %s</p>`, esc(name), esc(code), esc(reason))
+		ctaLabel = "Contact Support"
+		ctaURL = baseURL + "/contact"
+
+	case TplSubmissionReceived:
+		round := get("round_number", "1")
+		title := get("title", "Solution")
+		code := get("registration_code", "-")
+		subject = fmt.Sprintf("Round %s Submission Saved (%s) - All-India Innovation Code Challenge", round, code)
+		textBody = fmt.Sprintf("Hello %s,\n\nYour Round %s submission \"%s\" for %s has been saved successfully.\n\nView status at %s/dashboard\n\n- PMRG Solutions", name, round, title, code, baseURL)
+		badge = fmt.Sprintf("ROUND %s SUBMISSION SAVED", esc(round))
+		badgeColor = "#00D4FF"
+		heading = "Your Submission Has Been Recorded"
+		bodyHTML = fmt.Sprintf(`
+			<p style="margin:0 0 16px;color:#AAB4C8;font-size:15px;line-height:1.6;">Hello <strong style="color:#FFFFFF;">%s</strong>,</p>
+			<p style="margin:0 0 14px;color:#AAB4C8;font-size:15px;line-height:1.6;">We received your <strong style="color:#FFFFFF;">Round %s</strong> submission <strong style="color:#00D4FF;">%s</strong> (%s). Our judging panel will review it after the round window.</p>`, esc(name), esc(round), esc(title), esc(code))
+		ctaLabel = "View Dashboard"
+		ctaURL = baseURL + "/dashboard"
+
+	case TplAdminInquiryAlert:
+		sender := get("sender_email", "unknown")
+		subj := get("subject", "Inquiry")
+		msg := get("message", "")
+		subject = fmt.Sprintf("[Admin Alert] New Contact Inquiry: %s", subj)
+		textBody = fmt.Sprintf("New contact inquiry from %s (%s):\n\nSubject: %s\n\n%s\n\nManage in %s/admin", name, sender, subj, msg, baseURL)
+		badge = "ADMIN INQUIRY ALERT"
+		badgeColor = "#4263FF"
+		heading = "New Contact Inquiry Received"
+		bodyHTML = fmt.Sprintf(`
+			<p style="margin:0 0 12px;color:#AAB4C8;font-size:14px;"><strong style="color:#FFFFFF;">From:</strong> %s (%s)</p>
+			<p style="margin:0 0 12px;color:#AAB4C8;font-size:14px;"><strong style="color:#FFFFFF;">Subject:</strong> %s</p>
+			<p style="margin:0;color:#AAB4C8;font-size:14px;white-space:pre-line;">%s</p>`, esc(name), esc(sender), esc(subj), esc(msg))
+		ctaLabel = "Open Admin Console"
+		ctaURL = baseURL + "/admin"
+
+	case TplAdminFinanceAlert:
+		ord := get("order_id", "-")
+		details := get("details", "Payment anomaly or webhook mismatch detected.")
+		subject = fmt.Sprintf("[FINANCE ALERT] Payment Issue on Order %s", ord)
+		textBody = fmt.Sprintf("Finance Alert for Order %s:\n\n%s\n\nInspect immediately at %s/admin", ord, details, baseURL)
+		badge = "FINANCE ALERT"
+		badgeColor = "#EF4444"
+		heading = "Payment Anomaly Detected"
+		bodyHTML = fmt.Sprintf(`
+			<p style="margin:0 0 12px;color:#AAB4C8;font-size:14px;"><strong style="color:#FFFFFF;">Order ID:</strong> %s</p>
+			<p style="margin:0;color:#FCA5A5;font-size:14px;">%s</p>`, esc(ord), esc(details))
+		ctaLabel = "Inspect in Admin Console"
+		ctaURL = baseURL + "/admin"
 
 	default:
 		// Covers TplEventAnnouncement and any future custom announcements

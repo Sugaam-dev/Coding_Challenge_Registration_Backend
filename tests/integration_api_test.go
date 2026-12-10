@@ -89,14 +89,14 @@ func TestFullEndToEndPostgreSQLFlows(t *testing.T) {
 	regSvc := services.NewRegistrationService(pool, cfg, eventSvc, notif, audit, logger)
 	paySvc := services.NewPaymentService(pool, cfg, prov, regSvc, notif, audit, logger)
 	analyticsSvc := services.NewAnalyticsService(pool)
-	adminSvc := services.NewAdminService(pool, regSvc)
+	adminSvc := services.NewAdminService(pool, regSvc, cfg, notif, audit)
 
 	router := routes.NewRouter(routes.Dependencies{
 		Config:       cfg,
 		Cache:        cache,
 		AuthService:  authSvc,
 		AuthHandler:  handlers.NewAuthHandler(authSvc, cfg),
-		Public:       handlers.NewPublicHandler(eventSvc),
+		Public:       handlers.NewPublicHandler(eventSvc, notif, cfg.BootstrapAdminEmail),
 		Registration: handlers.NewRegistrationHandler(regSvc, eventSvc),
 		Payment:      handlers.NewPaymentHandler(paySvc, regSvc),
 		Admin:        handlers.NewAdminHandler(adminSvc, analyticsSvc, regSvc, paySvc, eventSvc, notif, audit),
@@ -282,10 +282,12 @@ func TestFullEndToEndPostgreSQLFlows(t *testing.T) {
 				"is_team_leader":       false,
 			},
 		},
-		"consent_accurate": true,
-		"consent_rules":    true,
-		"consent_terms":    true,
-		"consent_privacy":  true,
+		"payment_readiness":       "SELF_OR_TEAM",
+		"fee_commitment_accepted": true,
+		"consent_accurate":        true,
+		"consent_rules":           true,
+		"consent_terms":           true,
+		"consent_privacy":         true,
 	}
 
 	regResp := doReq(client, "POST", "/api/v1/registrations", regPayload)
@@ -300,10 +302,62 @@ func TestFullEndToEndPostgreSQLFlows(t *testing.T) {
 	}
 	_ = json.NewDecoder(regResp.Body).Decode(&regRes)
 	regResp.Body.Close()
-	if regResp.StatusCode != 201 || regRes.Data.Registration.TotalAmount != 1499 || regRes.Data.Registration.Status != "PENDING_PAYMENT" {
+	if regResp.StatusCode != 201 || regRes.Data.Registration.TotalAmount != 1499 || regRes.Data.Registration.Status != "UNDER_REVIEW" {
 		t.Fatalf("unexpected registration result status=%d body=%+v", regResp.StatusCode, regRes)
 	}
 	regID := regRes.Data.Registration.ID
+
+	// 5b. Create-order blocked before admin unlocks payment
+	blockedOrd := doReq(client, "POST", "/api/v1/payments/create-order", map[string]string{"registration_id": regID})
+	blockedOrd.Body.Close()
+	if blockedOrd.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 before payment unlock, got %d", blockedOrd.StatusCode)
+	}
+
+	// 5c. Participant confirms fee willingness
+	willResp := doReq(client, "POST", "/api/v1/registrations/"+regID+"/willingness", map[string]string{"willing": "YES"})
+	willResp.Body.Close()
+	if willResp.StatusCode != 200 {
+		t.Fatalf("expected 200 on willingness response, got %d", willResp.StatusCode)
+	}
+
+	// 5d. Super Admin unlocks payment with custom deadline
+	superJar, _ := cookiejar.New(nil)
+	superClient := &http.Client{Jar: superJar}
+	sCsrf, _ := superClient.Get(ts.URL + "/api/v1/auth/csrf")
+	var sCsrfBody struct{ Data struct{ CSRFToken string `json:"csrf_token"` } `json:"data"` }
+	_ = json.NewDecoder(sCsrf.Body).Decode(&sCsrfBody)
+	sCsrf.Body.Close()
+	doSuperReq := func(method, path string, body interface{}) *http.Response {
+		var r io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			r = bytes.NewReader(b)
+		}
+		req, _ := http.NewRequest(method, ts.URL+path, r)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "http://localhost:3000")
+		if method != "GET" {
+			req.Header.Set("X-CSRF-Token", sCsrfBody.Data.CSRFToken)
+		}
+		resp, err := superClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+	sl := doSuperReq("POST", "/api/v1/admin/auth/login", map[string]string{
+		"email": "super@pmrg.test", "password": "AdminPass#2026",
+	})
+	sl.Body.Close()
+	unlockResp := doSuperReq("POST", "/api/v1/admin/registrations/"+regID+"/payment-access", map[string]interface{}{
+		"action":       "enable_payment",
+		"due_in_hours": 48,
+	})
+	unlockResp.Body.Close()
+	if unlockResp.StatusCode != 200 {
+		t.Fatalf("expected 200 unlocking payment, got %d", unlockResp.StatusCode)
+	}
 
 	// 6. Payment Order -> Simulate Failed -> Retry -> Concurrent Verify Success -> PDF Download
 	ordResp := doReq(client, "POST", "/api/v1/payments/create-order", map[string]string{"registration_id": regID}, map[string]string{"Idempotency-Key": "ord-1"})
@@ -413,18 +467,7 @@ func TestFullEndToEndPostgreSQLFlows(t *testing.T) {
 	}
 
 	// Super Admin can export CSV
-	superJar, _ := cookiejar.New(nil)
-	superClient := &http.Client{Jar: superJar}
-	sCsrf, _ := superClient.Get(ts.URL + "/api/v1/auth/csrf")
-	var sCsrfBody struct{ Data struct{ CSRFToken string `json:"csrf_token"` } `json:"data"` }
-	_ = json.NewDecoder(sCsrf.Body).Decode(&sCsrfBody)
-	sCsrf.Body.Close()
-
-	sl := doAdminReq(superClient, sCsrfBody.Data.CSRFToken, "POST", "/api/v1/admin/auth/login", map[string]string{
-		"email": "super@pmrg.test", "password": "AdminPass#2026",
-	})
-	sl.Body.Close()
-	csvResp := doAdminReq(superClient, sCsrfBody.Data.CSRFToken, "GET", "/api/v1/admin/registrations/export", nil)
+	csvResp := doSuperReq("GET", "/api/v1/admin/registrations/export", nil)
 	csvBytes, _ := io.ReadAll(csvResp.Body)
 	csvResp.Body.Close()
 	if csvResp.StatusCode != 200 || !strings.Contains(string(csvBytes), "PMRG-CFS-") {

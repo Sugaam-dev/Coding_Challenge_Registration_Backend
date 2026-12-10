@@ -106,15 +106,17 @@ type TeamInfoInput struct {
 }
 
 type SubmitRegistrationInput struct {
-	RegistrationType string             `json:"registration_type"` // solo, team_2, team_4
-	ChallengeSlug    string             `json:"challenge_slug"`
-	TeamInfo         TeamInfoInput      `json:"team_info"`
-	Participants     []ParticipantInput `json:"participants"`
-	ConsentAccurate  bool               `json:"consent_accurate"`
-	ConsentRules     bool               `json:"consent_rules"`
-	ConsentTerms     bool               `json:"consent_terms"`
-	ConsentPrivacy   bool               `json:"consent_privacy"`
-	DraftID          *uuid.UUID         `json:"draft_id,omitempty"`
+	RegistrationType      string             `json:"registration_type"` // solo, team_2, team_4
+	ChallengeSlug         string             `json:"challenge_slug"`
+	TeamInfo              TeamInfoInput      `json:"team_info"`
+	Participants          []ParticipantInput `json:"participants"`
+	PaymentReadiness      string             `json:"payment_readiness,omitempty"` // SELF_OR_TEAM, REIMBURSEMENT, NEED_WAIVER
+	FeeCommitmentAccepted bool               `json:"fee_commitment_accepted"`
+	ConsentAccurate       bool               `json:"consent_accurate"`
+	ConsentRules          bool               `json:"consent_rules"`
+	ConsentTerms          bool               `json:"consent_terms"`
+	ConsentPrivacy        bool               `json:"consent_privacy"`
+	DraftID               *uuid.UUID         `json:"draft_id,omitempty"`
 }
 
 type SaveDraftInput struct {
@@ -150,6 +152,10 @@ func NewRegistrationService(pool *pgxpool.Pool, cfg *config.Config, eventSvc *Ev
 		audit:    audit,
 		logger:   logger,
 	}
+}
+
+func (s *RegistrationService) Config() *config.Config {
+	return s.cfg
 }
 
 func expectedTeamSize(regType string) (int, bool) {
@@ -333,6 +339,15 @@ func (s *RegistrationService) ValidateRegistrationInputWithEvent(in *SubmitRegis
 	if !in.ConsentAccurate || !in.ConsentRules || !in.ConsentTerms || !in.ConsentPrivacy {
 		errs["consent"] = "All mandatory declarations and policy agreements must be accepted."
 	}
+	readiness := strings.ToUpper(strings.TrimSpace(in.PaymentReadiness))
+	if readiness != "" && readiness != "SELF_OR_TEAM" && readiness != "REIMBURSEMENT" && readiness != "NEED_WAIVER" {
+		errs["payment_readiness"] = "Invalid payment readiness option."
+	}
+	if ev != nil {
+		if _, initFee, selFee, ok := ResolveRegistrationTierFees(ev, in.RegistrationType); ok && (initFee > 0 || selFee > 0) && !in.FeeCommitmentAccepted {
+			errs["fee_commitment"] = "Please acknowledge the participation fee schedule."
+		}
+	}
 
 	return errs
 }
@@ -460,8 +475,8 @@ func (s *RegistrationService) CreateOrUpdatePendingRegistration(ctx context.Cont
 		return nil, err
 	}
 
-	// Backend determines payable fee from active DB tier; never trust any amount from frontend.
-	teamSize, initialFee, selectionFee, ok := ResolveRegistrationTierFees(ev, in.RegistrationType)
+	// Backend determines payable fee + GST from active DB tier; never trust any amount from frontend.
+	teamSize, initBase, initGST, initialFee, selBase, selGST, selectionFee, gstRate, ok := ResolveRegistrationTierBreakdown(ev, in.RegistrationType)
 	if !ok {
 		return nil, &ValidationError{Fields: map[string]string{"registration_type": "Selected registration tier is invalid or inactive."}}
 	}
@@ -494,7 +509,7 @@ func (s *RegistrationService) CreateOrUpdatePendingRegistration(ctx context.Cont
 		SELECT id, registration_status, team_id
 		FROM registrations
 		WHERE event_id = $1 AND LOWER(team_leader_email) = $2
-		  AND registration_status IN ('DRAFT', 'PENDING_PAYMENT', 'PAYMENT_PROCESSING', 'CONFIRMED')
+		  AND registration_status IN ('DRAFT', 'UNDER_REVIEW', 'PAYMENT_ELIGIBLE', 'PENDING_PAYMENT', 'PAYMENT_PROCESSING', 'CONFIRMED')
 		ORDER BY created_at DESC
 		LIMIT 1
 		FOR UPDATE
@@ -505,7 +520,7 @@ func (s *RegistrationService) CreateOrUpdatePendingRegistration(ctx context.Cont
 	}
 
 	if err == nil {
-		if existingStatus == "CONFIRMED" {
+		if existingStatus == "CONFIRMED" || existingStatus == "UNDER_REVIEW" || existingStatus == "PAYMENT_ELIGIBLE" {
 			return nil, ErrDuplicateRegistration
 		}
 		if existingStatus == "PAYMENT_PROCESSING" {
@@ -559,12 +574,26 @@ func (s *RegistrationService) CreateOrUpdatePendingRegistration(ctx context.Cont
 	now := time.Now().UTC()
 	var regID uuid.UUID
 	var regCode string
+	readiness := strings.ToUpper(strings.TrimSpace(in.PaymentReadiness))
+	if readiness == "" {
+		readiness = "SELF_OR_TEAM"
+	}
+	intentScore := computeIntentScore(&in, readiness)
+
 	initRegStatus := "PENDING_PAYMENT"
 	initPayStatus := "CREATED"
+	paymentUnlocked := true
+	willingToPay := "PENDING"
 	var confirmedAt *time.Time
-	if initialFee == 0 {
+	if ev.PaymentApprovalRequired {
+		initRegStatus = "UNDER_REVIEW"
+		initPayStatus = "CREATED"
+		paymentUnlocked = false
+	} else if initialFee == 0 {
 		initRegStatus = "CONFIRMED"
 		initPayStatus = "SUCCESS"
+		paymentUnlocked = true
+		willingToPay = "YES"
 		confirmedAt = &now
 	}
 
@@ -573,16 +602,21 @@ func (s *RegistrationService) CreateOrUpdatePendingRegistration(ctx context.Cont
 		err = tx.QueryRow(ctx, `
 			UPDATE registrations SET
 				challenge_id = $2, registration_type = $3, team_size = $4, team_id = $5, team_name = $6,
-				total_amount = $7, initial_fee_inr = $8, selection_fee_inr = $9,
+				total_amount = $7, gst_rate_percent = $24,
+				initial_base_fee_inr = $25, initial_gst_inr = $26, initial_fee_inr = $8,
+				selection_base_fee_inr = $27, selection_gst_inr = $28, selection_fee_inr = $9,
 				registration_status = $10, payment_status = $11, confirmed_at = COALESCE($12, confirmed_at),
-				consent_accurate = $13, consent_rules = $14, consent_terms = $15, consent_privacy = $16,
-				consent_version = $17, consent_accepted_at = $18, updated_at = NOW()
+				payment_readiness = $13, fee_commitment_accepted = $14, intent_score = $15,
+				payment_unlocked = $16, willing_to_pay = $17,
+				consent_accurate = $18, consent_rules = $19, consent_terms = $20, consent_privacy = $21,
+				consent_version = $22, consent_accepted_at = $23, updated_at = NOW()
 			WHERE id = $1
 			RETURNING registration_code
 		`, regID, ch.ID, in.RegistrationType, teamSize, teamID, teamName, totalAmount, initialFee, selectionFee,
 			initRegStatus, initPayStatus, confirmedAt,
+			readiness, in.FeeCommitmentAccepted, intentScore, paymentUnlocked, willingToPay,
 			in.ConsentAccurate, in.ConsentRules, in.ConsentTerms, in.ConsentPrivacy,
-			ev.TermsVersion, now).Scan(&regCode)
+			ev.TermsVersion, now, gstRate, initBase, initGST, selBase, selGST).Scan(&regCode)
 		if err != nil {
 			return nil, err
 		}
@@ -598,19 +632,27 @@ func (s *RegistrationService) CreateOrUpdatePendingRegistration(ctx context.Cont
 			INSERT INTO registrations (
 				registration_code, event_id, challenge_id, registration_type, team_size,
 				team_id, team_name, team_leader_user_id, team_leader_email,
-				total_amount, initial_fee_inr, selection_fee_inr, currency, registration_status, payment_status, confirmed_at,
+				total_amount, gst_rate_percent,
+				initial_base_fee_inr, initial_gst_inr, initial_fee_inr,
+				selection_base_fee_inr, selection_gst_inr, selection_fee_inr,
+				currency, registration_status, payment_status, confirmed_at,
+				payment_readiness, fee_commitment_accepted, intent_score, payment_unlocked, willing_to_pay,
 				consent_accurate, consent_rules, consent_terms, consent_privacy,
 				consent_version, consent_accepted_at
 			) VALUES (
-				$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'INR', $13, $14, $15,
-				$16, $17, $18, $19, $20, $21
+				$1, $2, $3, $4, $5, $6, $7, $8, $9,
+				$10, $27, $28, $29, $11, $30, $31, $12,
+				'INR', $13, $14, $15,
+				$16, $17, $18, $19, $20,
+				$21, $22, $23, $24, $25, $26
 			)
 			RETURNING id
 		`, regCode, ev.ID, ch.ID, in.RegistrationType, teamSize,
 			teamID, teamName, leaderUserID, normLeaderEmail, totalAmount, initialFee, selectionFee,
 			initRegStatus, initPayStatus, confirmedAt,
+			readiness, in.FeeCommitmentAccepted, intentScore, paymentUnlocked, willingToPay,
 			in.ConsentAccurate, in.ConsentRules, in.ConsentTerms, in.ConsentPrivacy,
-			ev.TermsVersion, now).Scan(&regID)
+			ev.TermsVersion, now, gstRate, initBase, initGST, selBase, selGST).Scan(&regID)
 		if err != nil {
 			return nil, err
 		}
@@ -653,10 +695,16 @@ func (s *RegistrationService) CreateOrUpdatePendingRegistration(ctx context.Cont
 		}
 	}
 
+	histReason := "Registration submitted for payment"
+	if initRegStatus == "UNDER_REVIEW" {
+		histReason = "Application submitted for organiser review (payment gated)"
+	} else if initRegStatus == "CONFIRMED" {
+		histReason = "Free tier registration confirmed"
+	}
 	_, err = tx.Exec(ctx, `
 		INSERT INTO registration_status_history (registration_id, from_status, to_status, changed_by_type, changed_by_id, reason)
-		VALUES ($1, NULLIF($2, ''), 'PENDING_PAYMENT', 'user', $3, 'Registration submitted for payment')
-	`, regID, existingStatus, leaderUserID)
+		VALUES ($1, NULLIF($2, ''), $3, 'user', $4, $5)
+	`, regID, existingStatus, initRegStatus, leaderUserID, histReason)
 	if err != nil {
 		return nil, err
 	}
@@ -672,23 +720,70 @@ func (s *RegistrationService) CreateOrUpdatePendingRegistration(ctx context.Cont
 		return nil, err
 	}
 
-	s.audit.Log(ctx, "user", &leaderUserID, normLeaderEmail, "registration_pending_payment", "registration", regID.String(), map[string]interface{}{
+	if initRegStatus == "UNDER_REVIEW" && s.notif != nil {
+		for _, p := range in.Participants {
+			_ = s.notif.SendTemplate(ctx, p.Email, p.FullName, notifications.TplApplicationSubmitted, map[string]string{
+				"registration_code": regCode,
+				"challenge":         ch.Title,
+				"initial_fee":       fmt.Sprintf("%d", initialFee),
+			})
+		}
+	}
+
+	s.audit.Log(ctx, "user", &leaderUserID, normLeaderEmail, "registration_submitted", "registration", regID.String(), map[string]interface{}{
 		"registration_code": regCode,
 		"type":              in.RegistrationType,
+		"status":            initRegStatus,
+		"intent_score":      intentScore,
 		"amount":            totalAmount,
 	}, ip, ua)
 
 	return s.GetRegistrationByID(ctx, regID)
 }
 
+func computeIntentScore(in *SubmitRegistrationInput, readiness string) int {
+	score := 0
+	if in.FeeCommitmentAccepted && readiness != "NEED_WAIVER" {
+		score += 30
+	}
+	if len(strings.TrimSpace(in.TeamInfo.TechnicalInterests)) >= 40 {
+		score += 25
+	}
+	hasLink := strings.TrimSpace(in.TeamInfo.GitHubURL) != "" || strings.TrimSpace(in.TeamInfo.LinkedInURL) != ""
+	for _, p := range in.Participants {
+		if strings.TrimSpace(p.GitHubURL) != "" || strings.TrimSpace(p.LinkedInURL) != "" || strings.TrimSpace(p.PortfolioURL) != "" {
+			hasLink = true
+			break
+		}
+	}
+	if hasLink {
+		score += 20
+	}
+	if len(in.Participants) > 0 && len(in.TeamInfo.TechnicalSkills) > 0 && len(in.TeamInfo.PrimaryLanguages) > 0 {
+		score += 15
+	}
+	// Participant email is already OTP-verified prior to registration submission.
+	score += 10
+	if score > 100 {
+		score = 100
+	}
+	return score
+}
+
 func (s *RegistrationService) GetRegistrationByID(ctx context.Context, regID uuid.UUID) (*models.Registration, error) {
+	_, _ = s.ExpireOverduePaymentWindows(ctx)
 	var r models.Registration
 	err := s.pool.QueryRow(ctx, `
 		SELECT r.id, r.registration_code, r.event_id, r.challenge_id, c.slug, c.title, c.sector,
 		       r.registration_type, r.team_size, r.team_id, COALESCE(r.team_name, ''),
 		       r.team_leader_user_id, r.team_leader_email, r.total_amount,
-		       r.initial_fee_inr, r.selection_fee_inr, r.initial_paid_amount, r.selection_paid_amount, r.selection_status,
+		       r.gst_rate_percent, r.initial_base_fee_inr, r.initial_gst_inr, r.initial_fee_inr,
+		       r.selection_base_fee_inr, r.selection_gst_inr, r.selection_fee_inr,
+		       r.initial_paid_amount, r.selection_paid_amount, r.selection_status,
 		       r.currency, r.registration_status, r.payment_status,
+		       r.payment_readiness, r.fee_commitment_accepted, r.intent_score,
+		       r.willing_to_pay, COALESCE(r.willingness_note, ''), r.willingness_requested_at, r.willingness_responded_at,
+		       r.payment_unlocked, r.payment_unlocked_at, r.payment_due_at, COALESCE(r.admin_decision_note, ''),
 		       r.consent_accurate, r.consent_rules, r.consent_terms, r.consent_privacy,
 		       COALESCE(r.consent_version, ''), r.consent_accepted_at, r.confirmed_at, r.created_at, r.updated_at
 		FROM registrations r
@@ -698,8 +793,13 @@ func (s *RegistrationService) GetRegistrationByID(ctx context.Context, regID uui
 		&r.ID, &r.RegistrationCode, &r.EventID, &r.ChallengeID, &r.ChallengeSlug, &r.ChallengeTitle, &r.ChallengeSector,
 		&r.RegistrationType, &r.TeamSize, &r.TeamID, &r.TeamName,
 		&r.TeamLeaderUserID, &r.TeamLeaderEmail, &r.TotalAmount,
-		&r.InitialFeeINR, &r.SelectionFeeINR, &r.InitialPaidAmount, &r.SelectionPaidAmount, &r.SelectionStatus,
+		&r.GSTRatePercent, &r.InitialBaseFeeINR, &r.InitialGSTINR, &r.InitialFeeINR,
+		&r.SelectionBaseFeeINR, &r.SelectionGSTINR, &r.SelectionFeeINR,
+		&r.InitialPaidAmount, &r.SelectionPaidAmount, &r.SelectionStatus,
 		&r.Currency, &r.RegistrationStatus, &r.PaymentStatus,
+		&r.PaymentReadiness, &r.FeeCommitmentAccepted, &r.IntentScore,
+		&r.WillingToPay, &r.WillingnessNote, &r.WillingnessRequestedAt, &r.WillingnessRespondedAt,
+		&r.PaymentUnlocked, &r.PaymentUnlockedAt, &r.PaymentDueAt, &r.AdminDecisionNote,
 		&r.ConsentAccurate, &r.ConsentRules, &r.ConsentTerms, &r.ConsentPrivacy,
 		&r.ConsentVersion, &r.ConsentAcceptedAt, &r.ConfirmedAt, &r.CreatedAt, &r.UpdatedAt,
 	)
@@ -789,13 +889,19 @@ func (s *RegistrationService) GetRegistrationByID(ctx context.Context, regID uui
 // GetParticipantRegistrations returns all registrations where the authenticated email is the leader or a team member,
 // batch-loading teams, participants, and payments in O(1) queries to prevent N+1 round-trips.
 func (s *RegistrationService) GetParticipantRegistrations(ctx context.Context, email string) ([]models.Registration, error) {
+	_, _ = s.ExpireOverduePaymentWindows(ctx)
 	rows, err := s.pool.Query(ctx, `
 		SELECT r.id, r.registration_code, r.event_id, r.challenge_id,
 		       c.slug, c.title, c.sector,
 		       r.registration_type, r.team_size, r.team_id, COALESCE(r.team_name, ''),
 		       r.team_leader_user_id, r.team_leader_email,
-		       r.total_amount, r.initial_fee_inr, r.selection_fee_inr, r.initial_paid_amount, r.selection_paid_amount, r.selection_status,
+		       r.total_amount, r.gst_rate_percent, r.initial_base_fee_inr, r.initial_gst_inr, r.initial_fee_inr,
+		       r.selection_base_fee_inr, r.selection_gst_inr, r.selection_fee_inr,
+		       r.initial_paid_amount, r.selection_paid_amount, r.selection_status,
 		       r.currency, r.registration_status, r.payment_status,
+		       r.payment_readiness, r.fee_commitment_accepted, r.intent_score,
+		       r.willing_to_pay, COALESCE(r.willingness_note, ''), r.willingness_requested_at, r.willingness_responded_at,
+		       r.payment_unlocked, r.payment_unlocked_at, r.payment_due_at, COALESCE(r.admin_decision_note, ''),
 		       r.consent_accurate, r.consent_rules, r.consent_terms, r.consent_privacy,
 		       COALESCE(r.consent_version, ''), r.consent_accepted_at, r.confirmed_at, r.created_at, r.updated_at
 		FROM registrations r
@@ -822,8 +928,13 @@ func (s *RegistrationService) GetParticipantRegistrations(ctx context.Context, e
 			&r.ChallengeSlug, &r.ChallengeTitle, &r.ChallengeSector,
 			&r.RegistrationType, &r.TeamSize, &r.TeamID, &r.TeamName,
 			&r.TeamLeaderUserID, &r.TeamLeaderEmail,
-			&r.TotalAmount, &r.InitialFeeINR, &r.SelectionFeeINR, &r.InitialPaidAmount, &r.SelectionPaidAmount, &r.SelectionStatus,
+			&r.TotalAmount, &r.GSTRatePercent, &r.InitialBaseFeeINR, &r.InitialGSTINR, &r.InitialFeeINR,
+			&r.SelectionBaseFeeINR, &r.SelectionGSTINR, &r.SelectionFeeINR,
+			&r.InitialPaidAmount, &r.SelectionPaidAmount, &r.SelectionStatus,
 			&r.Currency, &r.RegistrationStatus, &r.PaymentStatus,
+			&r.PaymentReadiness, &r.FeeCommitmentAccepted, &r.IntentScore,
+			&r.WillingToPay, &r.WillingnessNote, &r.WillingnessRequestedAt, &r.WillingnessRespondedAt,
+			&r.PaymentUnlocked, &r.PaymentUnlockedAt, &r.PaymentDueAt, &r.AdminDecisionNote,
 			&r.ConsentAccurate, &r.ConsentRules, &r.ConsentTerms, &r.ConsentPrivacy,
 			&r.ConsentVersion, &r.ConsentAcceptedAt, &r.ConfirmedAt, &r.CreatedAt, &r.UpdatedAt,
 		); err != nil {
@@ -934,4 +1045,91 @@ func (s *RegistrationService) IsEmailInRegistration(ctx context.Context, regID u
 			EXISTS(SELECT 1 FROM participants WHERE registration_id = $1 AND LOWER(email) = LOWER($2))
 	`, regID, email).Scan(&isLeader, &isMember)
 	return isLeader, isMember, err
+}
+
+// RespondWillingness lets the team leader confirm whether they are willing to pay the tier fee once unlocked.
+func (s *RegistrationService) RespondWillingness(ctx context.Context, regID uuid.UUID, callerEmail, willing, note, ip, ua string) (*models.Registration, error) {
+	normWilling := strings.ToUpper(strings.TrimSpace(willing))
+	if normWilling != "YES" && normWilling != "NO" {
+		return nil, &ValidationError{Fields: map[string]string{"willing_to_pay": "Must be YES or NO."}}
+	}
+	trimmedNote := strings.TrimSpace(note)
+	if len(trimmedNote) > 500 {
+		return nil, &ValidationError{Fields: map[string]string{"note": "Note must be 500 characters or fewer."}}
+	}
+
+	var leaderEmail, status string
+	err := s.pool.QueryRow(ctx, `
+		SELECT team_leader_email, registration_status FROM registrations WHERE id = $1
+	`, regID).Scan(&leaderEmail, &status)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrRegistrationNotFound
+		}
+		return nil, err
+	}
+	if !strings.EqualFold(leaderEmail, callerEmail) {
+		return nil, ErrPaymentForbidden
+	}
+	if status == "CONFIRMED" || status == "REJECTED" {
+		return nil, errors.New("cannot update willingness after confirmation or rejection")
+	}
+
+	_, err = s.pool.Exec(ctx, `
+		UPDATE registrations SET
+			willing_to_pay = $2,
+			willingness_note = NULLIF($3, ''),
+			willingness_responded_at = NOW(),
+			updated_at = NOW()
+		WHERE id = $1
+	`, regID, normWilling, trimmedNote)
+	if err != nil {
+		return nil, err
+	}
+
+	s.audit.Log(ctx, "user", nil, callerEmail, "participant_willingness_updated", "registration", regID.String(), map[string]string{
+		"willing_to_pay": normWilling,
+		"note":           trimmedNote,
+	}, ip, ua)
+	return s.GetRegistrationByID(ctx, regID)
+}
+
+// ExpireOverduePaymentWindows transitions overdue PAYMENT_ELIGIBLE registrations to PAYMENT_EXPIRED.
+func (s *RegistrationService) ExpireOverduePaymentWindows(ctx context.Context) (int, error) {
+	rows, err := s.pool.Query(ctx, `
+		UPDATE registrations SET
+			registration_status = 'PAYMENT_EXPIRED',
+			payment_unlocked = FALSE,
+			updated_at = NOW()
+		WHERE registration_status = 'PAYMENT_ELIGIBLE'
+		  AND payment_due_at IS NOT NULL
+		  AND payment_due_at < NOW()
+		  AND payment_status <> 'SUCCESS'
+		RETURNING id, team_leader_email, COALESCE(team_name, ''), registration_code
+	`)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+
+	count := 0
+	for rows.Next() {
+		var rid uuid.UUID
+		var email, teamName, code string
+		if scanErr := rows.Scan(&rid, &email, &teamName, &code); scanErr == nil {
+			count++
+			_, _ = s.pool.Exec(ctx, `
+				INSERT INTO registration_status_history (registration_id, from_status, to_status, changed_by_type, reason)
+				VALUES ($1, 'PAYMENT_ELIGIBLE', 'PAYMENT_EXPIRED', 'system', 'Payment window deadline expired')
+			`, rid)
+			if s.notif != nil {
+				_ = s.notif.SendTemplate(ctx, email, teamName, notifications.TplPaymentExpired, map[string]string{
+					"registration_code": code,
+					"reason":            "Your payment window deadline passed before payment was completed.",
+				})
+			}
+			s.audit.Log(ctx, "system", nil, "system", "registration_payment_expired", "registration", rid.String(), map[string]string{"code": code}, "", "")
+		}
+	}
+	return count, nil
 }

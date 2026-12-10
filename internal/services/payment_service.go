@@ -27,6 +27,8 @@ var (
 	ErrAmountMismatch        = errors.New("payment amount or currency mismatch")
 	ErrWebhookUnauthorized   = errors.New("invalid webhook signature")
 	ErrSimulationDisabled    = errors.New("dummy payment simulation is disabled")
+	ErrPaymentNotUnlocked    = errors.New("payment has not been unlocked for your registration yet; please wait for organizer approval")
+	ErrPaymentWindowExpired  = errors.New("your payment window has expired; please contact the organizers if you need an extension")
 )
 
 type PaymentService struct {
@@ -101,6 +103,10 @@ func (s *PaymentService) CreateOrder(ctx context.Context, registrationID uuid.UU
 		}
 	}
 
+	if s.regSvc != nil {
+		_, _ = s.regSvc.ExpireOverduePaymentWindows(ctx)
+	}
+
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -109,17 +115,19 @@ func (s *PaymentService) CreateOrder(ctx context.Context, registrationID uuid.UU
 
 	var leaderEmail, regStatus, payStatus, regCode, currency, selStatus string
 	var totalAmount, initialFee, selectionFee, initialPaid, selectionPaid int
+	var paymentUnlocked bool
+	var paymentDueAt *time.Time
 	err = tx.QueryRow(ctx, `
 		SELECT team_leader_email, registration_status, payment_status, registration_code,
 		       total_amount, initial_fee_inr, selection_fee_inr, initial_paid_amount, selection_paid_amount,
-		       selection_status, currency
+		       selection_status, currency, payment_unlocked, payment_due_at
 		FROM registrations
 		WHERE id = $1
 		FOR UPDATE
 	`, registrationID).Scan(
 		&leaderEmail, &regStatus, &payStatus, &regCode,
 		&totalAmount, &initialFee, &selectionFee, &initialPaid, &selectionPaid,
-		&selStatus, &currency,
+		&selStatus, &currency, &paymentUnlocked, &paymentDueAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -142,6 +150,33 @@ func (s *PaymentService) CreateOrder(ctx context.Context, registrationID uuid.UU
 		payableAmount = selectionFee
 	} else if regStatus == "CONFIRMED" || payStatus == "SUCCESS" {
 		return nil, ErrAlreadyConfirmed
+	}
+
+	if payStage == "INITIAL" {
+		if regStatus == "PAYMENT_EXPIRED" {
+			return nil, ErrPaymentWindowExpired
+		}
+		if !paymentUnlocked || regStatus == "UNDER_REVIEW" || regStatus == "WAITLISTED" || regStatus == "REJECTED" {
+			return nil, ErrPaymentNotUnlocked
+		}
+		if paymentDueAt != nil && paymentDueAt.Before(time.Now().UTC()) {
+			_, _ = tx.Exec(ctx, `
+				UPDATE registrations
+				SET registration_status = 'PAYMENT_EXPIRED', payment_unlocked = FALSE, updated_at = NOW()
+				WHERE id = $1
+			`, registrationID)
+			_, _ = tx.Exec(ctx, `
+				INSERT INTO registration_status_history (registration_id, from_status, to_status, changed_by_type, reason)
+				VALUES ($1, $2, 'PAYMENT_EXPIRED', 'system', 'Payment window expired')
+			`, registrationID, regStatus)
+			_ = tx.Commit(ctx)
+			if s.notif != nil {
+				s.notif.SendTemplate(ctx, leaderEmail, leaderEmail, notifications.TplPaymentExpired, map[string]string{
+					"registration_code": regCode,
+				})
+			}
+			return nil, ErrPaymentWindowExpired
+		}
 	}
 
 	// Reconcile or block if a CREATED/PENDING payment already exists for this stage
@@ -305,6 +340,13 @@ func (s *PaymentService) VerifyPayment(ctx context.Context, orderID, callerEmail
 func (s *PaymentService) HandleWebhook(ctx context.Context, headers map[string]string, rawBody []byte, ip, ua string) (*models.Payment, error) {
 	evt, err := s.provider.VerifyWebhookSignature(headers, rawBody)
 	if err != nil {
+		if s.notif != nil && s.cfg.BootstrapAdminEmail != "" {
+			s.notif.SendTemplate(ctx, s.cfg.BootstrapAdminEmail, "Finance Admin", notifications.TplAdminFinanceAlert, map[string]string{
+				"alert_type": "Invalid Webhook Signature",
+				"order_id":   "N/A",
+				"details":    fmt.Sprintf("Signature verification failed from IP %s: %v", ip, err),
+			})
+		}
 		return nil, ErrWebhookUnauthorized
 	}
 
@@ -326,14 +368,15 @@ func (s *PaymentService) applyPaymentStatusAtomic(ctx context.Context, orderID, 
 	var oldPayStatus, oldRegStatus, leaderEmail, provider, payStage string
 	var expectedAmount int
 	var currency string
+	var paymentUnlocked bool
 
 	err = tx.QueryRow(ctx, `
-		SELECT p.id, p.registration_id, p.payment_status, r.registration_status, r.team_leader_email, p.provider, p.payment_stage, p.amount, p.currency
+		SELECT p.id, p.registration_id, p.payment_status, r.registration_status, r.team_leader_email, p.provider, p.payment_stage, p.amount, p.currency, r.payment_unlocked
 		FROM payments p
 		JOIN registrations r ON r.id = p.registration_id
 		WHERE p.order_id = $1
 		FOR UPDATE OF p, r
-	`, orderID).Scan(&payID, &regID, &oldPayStatus, &oldRegStatus, &leaderEmail, &provider, &payStage, &expectedAmount, &currency)
+	`, orderID).Scan(&payID, &regID, &oldPayStatus, &oldRegStatus, &leaderEmail, &provider, &payStage, &expectedAmount, &currency, &paymentUnlocked)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, nil, ErrOrderNotFound
@@ -350,10 +393,14 @@ func (s *PaymentService) applyPaymentStatusAtomic(ctx context.Context, orderID, 
 	}
 
 	// Verify webhook amount and currency match the authoritative database order.
-	if expectedEvtAmount > 0 && expectedEvtAmount != expectedAmount {
-		return nil, nil, ErrAmountMismatch
-	}
-	if expectedEvtCurrency != "" && !strings.EqualFold(expectedEvtCurrency, currency) {
+	if (expectedEvtAmount > 0 && expectedEvtAmount != expectedAmount) || (expectedEvtCurrency != "" && !strings.EqualFold(expectedEvtCurrency, currency)) {
+		if s.notif != nil && s.cfg.BootstrapAdminEmail != "" {
+			s.notif.SendTemplate(ctx, s.cfg.BootstrapAdminEmail, "Finance Admin", notifications.TplAdminFinanceAlert, map[string]string{
+				"alert_type": "Payment Amount/Currency Mismatch",
+				"order_id":   orderID,
+				"details":    fmt.Sprintf("Expected %s %d, got %s %d (actor: %s, tx: %s)", currency, expectedAmount, expectedEvtCurrency, expectedEvtAmount, actorSource, txID),
+			})
+		}
 		return nil, nil, ErrAmountMismatch
 	}
 
@@ -373,7 +420,11 @@ func (s *PaymentService) applyPaymentStatusAtomic(ctx context.Context, orderID, 
 		}
 	case "FAILED", "CANCELLED", "EXPIRED":
 		if payStage != "SELECTION" {
-			newRegStatus = "PENDING_PAYMENT"
+			if paymentUnlocked || oldRegStatus == "PAYMENT_ELIGIBLE" {
+				newRegStatus = "PAYMENT_ELIGIBLE"
+			} else {
+				newRegStatus = "PENDING_PAYMENT"
+			}
 		}
 	}
 

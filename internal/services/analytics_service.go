@@ -47,22 +47,31 @@ func (s *AnalyticsService) TrackEvent(ctx context.Context, eventName, fingerprin
 }
 
 type OverviewStats struct {
-	TotalRegistrations     int                 `json:"total_registrations"`
-	ConfirmedRegistrations int                 `json:"confirmed_registrations"`
-	PendingRegistrations   int                 `json:"pending_registrations"`
-	FailedPayments         int                 `json:"failed_payments"`
-	SoloRegistrations      int                 `json:"solo_registrations"`
-	Team2Registrations     int                 `json:"team2_registrations"`
-	Team4Registrations     int                 `json:"team4_registrations"`
-	VerifiedRevenueINR     int64               `json:"verified_revenue_inr"`
-	StudentRegistrations   int                 `json:"student_registrations"`
-	WorkingProfessionals   int                 `json:"working_professionals"`
-	FreelancerCount        int                 `json:"freelancer_registrations"`
-	RecentGraduateCount    int                 `json:"recent_graduate_registrations"`
-	OtherCategoryCount     int                 `json:"other_registrations"`
-	ChallengeDistribution  []LabelCount        `json:"challenge_distribution"`
-	StateDistribution      []LabelCount        `json:"state_distribution"`
-	DailyTrends            []DailyTrendPoint   `json:"daily_trends"`
+	TotalRegistrations         int                 `json:"total_registrations"`
+	ConfirmedRegistrations     int                 `json:"confirmed_registrations"`
+	PendingRegistrations       int                 `json:"pending_registrations"`
+	UnderReviewCount           int                 `json:"under_review_count"`
+	PaymentEligibleCount       int                 `json:"payment_eligible_count"`
+	PaymentExpiredCount        int                 `json:"payment_expired_count"`
+	WaitlistedCount            int                 `json:"waitlisted_count"`
+	RejectedCount              int                 `json:"rejected_count"`
+	WillingYesCount            int                 `json:"willing_yes_count"`
+	WillingNoCount             int                 `json:"willing_no_count"`
+	WillingPendingCount        int                 `json:"willing_pending_count"`
+	ProjectedInitialRevenueINR int64               `json:"projected_initial_revenue_inr"`
+	FailedPayments             int                 `json:"failed_payments"`
+	SoloRegistrations          int                 `json:"solo_registrations"`
+	Team2Registrations         int                 `json:"team2_registrations"`
+	Team4Registrations         int                 `json:"team4_registrations"`
+	VerifiedRevenueINR         int64               `json:"verified_revenue_inr"`
+	StudentRegistrations       int                 `json:"student_registrations"`
+	WorkingProfessionals       int                 `json:"working_professionals"`
+	FreelancerCount            int                 `json:"freelancer_registrations"`
+	RecentGraduateCount        int                 `json:"recent_graduate_registrations"`
+	OtherCategoryCount         int                 `json:"other_registrations"`
+	ChallengeDistribution      []LabelCount        `json:"challenge_distribution"`
+	StateDistribution          []LabelCount        `json:"state_distribution"`
+	DailyTrends                []DailyTrendPoint   `json:"daily_trends"`
 	Funnel                 FunnelMetrics       `json:"funnel"`
 }
 
@@ -90,6 +99,12 @@ type FunnelMetrics struct {
 	ConversionRate        float64 `json:"conversion_rate"`
 }
 
+func (s *AnalyticsService) InvalidateOverviewCache(ctx context.Context) {
+	if s.cache != nil {
+		_ = s.cache.Delete(ctx, cacheKeyAnalyticsOverview)
+	}
+}
+
 func (s *AnalyticsService) GetOverview(ctx context.Context) (*OverviewStats, error) {
 	if s.cache != nil {
 		if raw, hit, err := s.cache.Get(ctx, cacheKeyAnalyticsOverview); err == nil && hit {
@@ -105,7 +120,16 @@ func (s *AnalyticsService) GetOverview(ctx context.Context) (*OverviewStats, err
 		SELECT
 			COUNT(*),
 			COUNT(*) FILTER (WHERE registration_status = 'CONFIRMED'),
-			COUNT(*) FILTER (WHERE registration_status IN ('PENDING_PAYMENT', 'PAYMENT_PROCESSING', 'DRAFT')),
+			COUNT(*) FILTER (WHERE registration_status IN ('UNDER_REVIEW', 'PAYMENT_ELIGIBLE', 'PENDING_PAYMENT', 'PAYMENT_PROCESSING', 'DRAFT')),
+			COUNT(*) FILTER (WHERE registration_status = 'UNDER_REVIEW'),
+			COUNT(*) FILTER (WHERE registration_status = 'PAYMENT_ELIGIBLE'),
+			COUNT(*) FILTER (WHERE registration_status = 'PAYMENT_EXPIRED'),
+			COUNT(*) FILTER (WHERE registration_status = 'WAITLISTED'),
+			COUNT(*) FILTER (WHERE registration_status = 'REJECTED'),
+			COUNT(*) FILTER (WHERE willing_to_pay = 'YES' AND registration_status != 'REJECTED'),
+			COUNT(*) FILTER (WHERE willing_to_pay = 'NO' AND registration_status != 'REJECTED'),
+			COUNT(*) FILTER (WHERE willing_to_pay = 'PENDING' AND registration_status IN ('UNDER_REVIEW', 'WAITLISTED')),
+			COALESCE(SUM(CASE WHEN initial_fee_inr > 0 THEN initial_fee_inr ELSE total_amount END) FILTER (WHERE willing_to_pay = 'YES' AND payment_status != 'SUCCESS' AND registration_status NOT IN ('REJECTED', 'PAYMENT_EXPIRED')), 0),
 			COUNT(*) FILTER (WHERE registration_type = 'solo'),
 			COUNT(*) FILTER (WHERE registration_type = 'team_2'),
 			COUNT(*) FILTER (WHERE registration_type = 'team_4')
@@ -114,6 +138,15 @@ func (s *AnalyticsService) GetOverview(ctx context.Context) (*OverviewStats, err
 		&stats.TotalRegistrations,
 		&stats.ConfirmedRegistrations,
 		&stats.PendingRegistrations,
+		&stats.UnderReviewCount,
+		&stats.PaymentEligibleCount,
+		&stats.PaymentExpiredCount,
+		&stats.WaitlistedCount,
+		&stats.RejectedCount,
+		&stats.WillingYesCount,
+		&stats.WillingNoCount,
+		&stats.WillingPendingCount,
+		&stats.ProjectedInitialRevenueINR,
 		&stats.SoloRegistrations,
 		&stats.Team2Registrations,
 		&stats.Team4Registrations,
@@ -230,7 +263,7 @@ func (s *AnalyticsService) GetOverview(ctx context.Context) (*OverviewStats, err
 
 	if s.cache != nil {
 		if b, err := json.Marshal(stats); err == nil {
-			_ = s.cache.Set(ctx, cacheKeyAnalyticsOverview, string(b), 30*time.Second)
+			_ = s.cache.Set(ctx, cacheKeyAnalyticsOverview, string(b), 5*time.Second)
 		}
 	}
 

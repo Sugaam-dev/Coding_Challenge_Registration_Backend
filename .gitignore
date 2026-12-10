@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+bin/
+*.exe
+coverage.out
+*.log
+tmp/
+pgdata/
+.DS_Store
+Thumbs.db

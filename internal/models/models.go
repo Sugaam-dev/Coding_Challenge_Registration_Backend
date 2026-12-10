@@ -57,16 +57,18 @@ type Event struct {
 	Organiser            string          `json:"organiser"`
 	Tagline              string          `json:"tagline"`
 	Description          string          `json:"description"`
-	IsRegistrationOpen   bool            `json:"is_registration_open"`
-	RegistrationCapacity *int            `json:"registration_capacity,omitempty"`
+	IsRegistrationOpen      bool            `json:"is_registration_open"`
+	PaymentApprovalRequired bool            `json:"payment_approval_required"`
+	RegistrationCapacity    *int            `json:"registration_capacity,omitempty"`
 	RegistrationDeadline *time.Time      `json:"registration_deadline,omitempty"`
 	EventStartDate       *time.Time      `json:"event_start_date,omitempty"`
 	FinaleDate           *time.Time      `json:"finale_date,omitempty"`
 	FinaleVenue          *string         `json:"finale_venue,omitempty"`
 	SoloFeeINR           int             `json:"solo_fee_inr"`
-	Team2FeeINR          int             `json:"team2_fee_inr"`
-	Team4FeeINR          int             `json:"team4_fee_inr"`
-	RegistrationTiers    json.RawMessage `json:"registration_tiers"`
+	Team2FeeINR             int             `json:"team2_fee_inr"`
+	Team4FeeINR             int             `json:"team4_fee_inr"`
+	GSTRatePercent          int             `json:"gst_rate_percent"`
+	RegistrationTiers       json.RawMessage `json:"registration_tiers"`
 	Timeline             json.RawMessage `json:"timeline"`
 	PrizePoolTotalINR    int             `json:"prize_pool_total_inr"`
 	PrizePoolConfirmed   bool            `json:"prize_pool_confirmed"`
@@ -83,15 +85,21 @@ type Event struct {
 }
 
 type RegistrationTier struct {
-	Code            string `json:"code"`
-	Label           string `json:"label"`
-	TeamSize        int    `json:"team_size"`
-	FeeINR          int    `json:"fee_inr"`
-	InitialFeeINR   int    `json:"initial_fee_inr"`
-	SelectionFeeINR int    `json:"selection_fee_inr"`
-	Description     string `json:"description"`
-	IsActive        bool   `json:"is_active"`
-	SortOrder       int    `json:"sort_order"`
+	Code                string `json:"code"`
+	Label               string `json:"label"`
+	TeamSize            int    `json:"team_size"`
+	BaseFeeINR          int    `json:"base_fee_inr"`
+	GSTAmountINR        int    `json:"gst_amount_inr"`
+	FeeINR              int    `json:"fee_inr"`
+	InitialBaseFeeINR   int    `json:"initial_base_fee_inr"`
+	InitialGSTINR       int    `json:"initial_gst_inr"`
+	InitialFeeINR       int    `json:"initial_fee_inr"`
+	SelectionBaseFeeINR int    `json:"selection_base_fee_inr"`
+	SelectionGSTINR     int    `json:"selection_gst_inr"`
+	SelectionFeeINR     int    `json:"selection_fee_inr"`
+	Description         string `json:"description"`
+	IsActive            bool   `json:"is_active"`
+	SortOrder           int    `json:"sort_order"`
 }
 
 type EventPrize struct {
@@ -226,16 +234,32 @@ type Registration struct {
 	TeamName           string        `json:"team_name,omitempty"`
 	TeamLeaderUserID   uuid.UUID     `json:"team_leader_user_id"`
 	TeamLeaderEmail    string        `json:"team_leader_email"`
-	TotalAmount         int           `json:"total_amount"`
-	InitialFeeINR       int           `json:"initial_fee_inr"`
-	SelectionFeeINR     int           `json:"selection_fee_inr"`
-	InitialPaidAmount   int           `json:"initial_paid_amount"`
-	SelectionPaidAmount int           `json:"selection_paid_amount"`
-	SelectionStatus     string        `json:"selection_status"`
-	Currency            string        `json:"currency"`
-	RegistrationStatus string        `json:"registration_status"`
-	PaymentStatus      string        `json:"payment_status"`
-	ConsentAccurate    bool          `json:"consent_accurate"`
+	TotalAmount            int        `json:"total_amount"`
+	GSTRatePercent         int        `json:"gst_rate_percent"`
+	InitialBaseFeeINR      int        `json:"initial_base_fee_inr"`
+	InitialGSTINR          int        `json:"initial_gst_inr"`
+	InitialFeeINR          int        `json:"initial_fee_inr"`
+	SelectionBaseFeeINR    int        `json:"selection_base_fee_inr"`
+	SelectionGSTINR        int        `json:"selection_gst_inr"`
+	SelectionFeeINR        int        `json:"selection_fee_inr"`
+	InitialPaidAmount      int        `json:"initial_paid_amount"`
+	SelectionPaidAmount    int        `json:"selection_paid_amount"`
+	SelectionStatus        string     `json:"selection_status"`
+	Currency               string     `json:"currency"`
+	RegistrationStatus     string     `json:"registration_status"`
+	PaymentStatus          string     `json:"payment_status"`
+	PaymentReadiness       string     `json:"payment_readiness"`
+	FeeCommitmentAccepted  bool       `json:"fee_commitment_accepted"`
+	IntentScore            int        `json:"intent_score"`
+	WillingToPay           string     `json:"willing_to_pay"`
+	WillingnessNote        string     `json:"willingness_note,omitempty"`
+	WillingnessRequestedAt *time.Time `json:"willingness_requested_at,omitempty"`
+	WillingnessRespondedAt *time.Time `json:"willingness_responded_at,omitempty"`
+	PaymentUnlocked         bool       `json:"payment_unlocked"`
+	PaymentUnlockedAt       *time.Time `json:"payment_unlocked_at,omitempty"`
+	PaymentDueAt            *time.Time `json:"payment_due_at,omitempty"`
+	AdminDecisionNote       string     `json:"admin_decision_note,omitempty"`
+	ConsentAccurate         bool       `json:"consent_accurate"`
 	ConsentRules       bool          `json:"consent_rules"`
 	ConsentTerms       bool          `json:"consent_terms"`
 	ConsentPrivacy     bool          `json:"consent_privacy"`
