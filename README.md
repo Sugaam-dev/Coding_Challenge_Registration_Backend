@@ -1,0 +1,105 @@
+# All-India Innovation Code Challenge — Backend API
+
+Authoritative Go REST API backend for the **All-India Innovation Code Challenge**, organised by **PMRG Solutions**. Built with **Go 1.24**, **Chi v5**, **PostgreSQL (`pgx/v5`)**, **Redis**, and **gofpdf**.
+
+> **Separated Repository Architecture:** This repository contains only the **Backend API, SQL migrations, and automated tests**. The Next.js frontend and architecture docs live in [**Coding_Challenge_Registration**](https://github.com/Sugaam-dev/Coding_Challenge_Registration).
+
+---
+
+## Core Architecture & Features
+
+- **Dual Authentication & Session Security**
+  - Participant onboarding via single-use Email OTP + Password auth (`HttpOnly` JWT access/refresh cookies with token rotation & reuse detection + double-submit `X-CSRF-Token`).
+  - Isolated Admin authentication & RBAC (`super_admin`, `event_manager`, `finance_manager`, `read_only_analyst`).
+  - Rate limiting per IP & email (backed by Redis in production; in-memory fallback in local dev).
+- **Admin-Controlled Registration Payment Gate & Seat Priority**
+  - Configurable `payment_approval_required` flag per event (defaults to `TRUE`).
+  - Registrations save as `UNDER_REVIEW` (`payment_unlocked = FALSE`) with `payment_readiness`, `fee_commitment_accepted`, and server-computed `intent_score` (`0–100`).
+  - Pre-activation Seat Priority workflow (`willing_to_pay`: `PENDING | YES | NO`, `willingness_requested_at`) with live demand & revenue forecasting.
+  - Individual & bulk (`MaxBulkRegistrationsPerBatch = 100`) Admin controls: `enable_payment`, `extend_deadline`, `request_willingness`, `revoke_payment`, `waitlist`, and `reject` with dynamic `payment_due_at` deadlines + automatic 15-minute & lazy expiry sweeps (`PAYMENT_EXPIRED`).
+- **Authoritative Pricing & Automatic GST Engine**
+  - Admin configures Stage 1 & Stage 2 **Base Fees (INR)** and event **GST Rate (%)** (`0–28%`, default `18%`).
+  - Backend computes and snapshots `initial_base_fee_inr`, `initial_gst_inr`, `initial_fee_inr`, `selection_base_fee_inr`, `selection_gst_inr`, `selection_fee_inr`, and `total_amount` on every registration (`ResolveRegistrationTierBreakdown`) — client-sent amounts are never trusted.
+- **Branded GST Tax Invoice PDF Generator (`internal/services/pdf_service.go`)**
+  - Generates downloadable PDFs (`GET /api/v1/registrations/{id}/pdf`) with embedded company logo ([pmrglogo1.png](internal/services/assets/pmrglogo1.png)), `TAX INVOICE` / `OFFICIAL PAYMENT RECEIPT` classification, `INV-<REG_CODE>`, SAC code, Supplier GSTIN/Address/State, Place of Supply, automatic **CGST+SGST** (intra-state) vs **IGST** (inter-state) breakdown, settlement refs, and squad roster.
+- **Payment Processing**
+  - Supports development payment simulator (`dummy`, strictly blocked when `APP_ENV=production`) and **Cashfree** order creation, status verification, HMAC webhook verification, idempotency keys, and Admin reconciliation.
+- **3-Tier Priority Email Engine (`internal/notifications/service.go`)**
+  - **Tier 1 (3 workers, 3 attempts):** OTP verification, password reset alerts, finance mismatch/webhook alerts.
+  - **Tier 2 (2 workers, 2 attempts):** Payment receipts, confirmed registrations, payment unlock notices, application acknowledgements, submission receipts, inquiry alerts.
+  - **Tier 3 (1 paced worker @ 150ms interval):** Seat priority invitations, announcements, reminders, and expiry updates (prevents SMTP rate-limit throttling on free-tier relays like Brevo/Resend).
+
+---
+
+## Directory Structure
+
+```text
+.
+├── cmd/server/main.go             # Server entrypoint, DI wiring, background expiry ticker, graceful shutdown
+├── internal/
+│   ├── auth/                      # JWT signing/verification, password hashing, CSRF & cookie helpers
+│   ├── config/                    # Strict env configuration loader & production safety guards
+│   ├── database/                  # PostgreSQL pool, embedded migration runner, Redis / Memory CacheStore
+│   ├── handlers/                  # HTTP handlers (auth, public, registration, payment, admin, analytics)
+│   ├── httputil/                  # JSON/error responses, trusted proxy IP extraction
+│   ├── middleware/                # CORS, CSRF, rate limiters, auth guards, metrics & structured logging
+│   ├── models/                    # Domain structs (Event, Registration, Payment, Submission, etc.)
+│   ├── notifications/             # 3-tier SMTP worker pool & HTML/plain-text transactional templates
+│   ├── payments/                  # Provider interface (Dummy & Cashfree)
+│   ├── routes/                    # Chi router & RBAC route groups (/api/v1)
+│   └── services/                  # Business logic, GST calculator, PDF Tax Invoice generator (+ assets/)
+├── migrations/                    # Embedded PostgreSQL SQL migrations (001 through 010)
+├── tests/                         # Unit tests, k6 load script, and API integration test suite
+├── .env.example                   # Complete environment variable template
+├── Dockerfile                     # Multi-stage Alpine production image
+└── go.mod / go.sum
+```
+
+---
+
+## Quick Start (Local Development)
+
+### Prerequisites
+- **Go 1.24+**
+- **PostgreSQL 16+**
+- **Redis 7+** (optional in `APP_ENV=development`; **required** in `APP_ENV=production`)
+
+### 1. Configure Environment Variables
+```powershell
+Copy-Item .env.example .env
+```
+Key variables in `.env`:
+- **Database & Cache:** `DATABASE_URL`, `REDIS_URL` (leave `REDIS_URL` empty in dev for in-memory store)
+- **CORS & Cookies:** `FRONTEND_URL=http://localhost:3000`, `ALLOWED_ORIGINS=http://localhost:3000`, `COOKIE_SECURE=false`, `COOKIE_SAMESITE=lax`
+- **Payments:** `PAYMENT_PROVIDER=dummy`, `ENABLE_DUMMY_PAYMENT_SIMULATION=true` (or `cashfree` credentials)
+- **Email:** `EMAIL_PROVIDER=console` in local dev, or `EMAIL_PROVIDER=smtp` with Port `587` (`STARTTLS`) credentials (`SMTP_HOST`, `SMTP_PORT=587`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM_EMAIL`, `SMTP_FROM_NAME`)
+- **Tax Invoice Metadata (Optional):** `INVOICE_COMPANY_NAME`, `INVOICE_COMPANY_ADDRESS`, `INVOICE_SUPPLIER_STATE`, `INVOICE_GSTIN`, `INVOICE_SAC_CODE=998596`
+- **Admin Bootstrap:** `BOOTSTRAP_ADMIN_EMAIL`, `BOOTSTRAP_ADMIN_PASSWORD`, `BOOTSTRAP_ADMIN_NAME` (seeds initial Super Admin on first boot if `admin_users` is empty)
+
+### 2. Run Migrations & Server
+PostgreSQL migrations (`migrations/001..010`) run **automatically on server startup**:
+```powershell
+go mod tidy
+go run ./cmd/server
+```
+Health check: `GET http://localhost:8080/api/v1/health`
+
+### 3. Build & Run Tests
+```powershell
+# Compile all packages
+go build ./...
+
+# Run unit tests (integration_api_test.go runs automatically when TEST_DATABASE_URL is set)
+go test -count=1 ./...
+```
+
+---
+
+## Production / VPS Deployment Checklist
+
+1. Set `APP_ENV=production`, `ENABLE_DUMMY_PAYMENT_SIMULATION=false`, and strong 32+ character `JWT_ACCESS_SECRET` & `CSRF_SECRET`.
+2. Provide a live `REDIS_URL` and managed `DATABASE_URL` (`sslmode=require`).
+3. Set `FRONTEND_URL=https://challenge.yourdomain.com`, `ALLOWED_ORIGINS=https://challenge.yourdomain.com`, `COOKIE_DOMAIN=.yourdomain.com`, `COOKIE_SECURE=true`, `COOKIE_SAMESITE=lax`.
+4. Configure `EMAIL_PROVIDER=smtp` using a transactional SMTP relay (e.g., Brevo, Amazon SES, Resend, or Mailjet on port `587`) with verified domain **SPF/DKIM/DMARC** DNS records.
+5. Configure your real company `INVOICE_GSTIN`, `INVOICE_COMPANY_ADDRESS`, `INVOICE_SUPPLIER_STATE`, and `INVOICE_SAC_CODE` for compliant GST Tax Invoices.
+6. Build binary (`go build -ldflags="-s -w" -o server ./cmd/server`) or container (`docker build -t pmrg-challenge-backend .`) behind Nginx TLS termination.
