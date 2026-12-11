@@ -169,7 +169,7 @@ func Load() (*Config, error) {
 		AzureTenantID:          strings.TrimSpace(os.Getenv("AZURE_TENANT_ID")),
 		AzureClientID:          strings.TrimSpace(os.Getenv("AZURE_CLIENT_ID")),
 		AzureClientSecret:      strings.TrimSpace(os.Getenv("AZURE_CLIENT_SECRET")),
-		MailSender:             getEnv("MAIL_SENDER", strings.TrimSpace(os.Getenv("SMTP_FROM_EMAIL"))),
+		MailSender:             strings.TrimSpace(os.Getenv("MAIL_SENDER")),
 		BootstrapAdminEmail:    strings.TrimSpace(os.Getenv("BOOTSTRAP_ADMIN_EMAIL")),
 		BootstrapAdminPassword: strings.TrimSpace(os.Getenv("BOOTSTRAP_ADMIN_PASSWORD")),
 		BootstrapAdminName:     strings.TrimSpace(os.Getenv("BOOTSTRAP_ADMIN_NAME")),
