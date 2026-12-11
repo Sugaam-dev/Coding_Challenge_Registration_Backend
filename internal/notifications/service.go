@@ -54,13 +54,15 @@ type emailJob struct {
 	textBody       string
 	htmlBody       string
 	key            TemplateKey
-	priority       int // 1 = critical (OTP/security/finance alert), 2 = transactional, 3 = bulk/lifecycle
+	provider       string // azure | smtp
+	priority       int    // 1 = critical (OTP/security/finance alert), 2 = transactional, 3 = bulk/lifecycle
 }
 
 type Service struct {
 	pool           *pgxpool.Pool
 	cfg            *config.Config
 	logger         *slog.Logger
+	azure          *azureMailer
 	highPriorityCh chan emailJob
 	txPriorityCh   chan emailJob
 	bulkPriorityCh chan emailJob
@@ -82,10 +84,16 @@ func classifyTemplatePriority(key TemplateKey) int {
 }
 
 func NewService(pool *pgxpool.Pool, cfg *config.Config, logger *slog.Logger) *Service {
+	var az *azureMailer
+	if cfg != nil && strings.EqualFold(cfg.EmailProvider, "azure") && cfg.AzureTenantID != "" && cfg.AzureClientID != "" && cfg.AzureClientSecret != "" && cfg.MailSender != "" {
+		az = newAzureMailer(cfg.AzureTenantID, cfg.AzureClientID, cfg.AzureClientSecret, cfg.MailSender)
+	}
+
 	s := &Service{
 		pool:           pool,
 		cfg:            cfg,
 		logger:         logger,
+		azure:          az,
 		highPriorityCh: make(chan emailJob, 512),
 		txPriorityCh:   make(chan emailJob, 1024),
 		bulkPriorityCh: make(chan emailJob, 4096),
@@ -102,9 +110,15 @@ func NewService(pool *pgxpool.Pool, cfg *config.Config, logger *slog.Logger) *Se
 		s.wg.Add(1)
 		go s.runWorker(s.txPriorityCh, 2, 0)
 	}
-	// Tier 3: 1 paced worker (~6 emails/sec) prevents bulk blasts from hitting free-tier SMTP burst limits.
+	// Tier 3: 1 paced worker (~6 emails/sec) prevents bulk blasts from hitting free-tier SMTP/Graph burst limits.
 	s.wg.Add(1)
 	go s.runWorker(s.bulkPriorityCh, 3, 150*time.Millisecond)
+
+	// Durable PostgreSQL Outbox sweeper recovers missed/retryable QUEUED jobs after restarts or transient rate limits.
+	if pool != nil && cfg != nil && (cfg.EmailProvider == "azure" || cfg.EmailProvider == "smtp") {
+		s.wg.Add(1)
+		go s.runOutboxSweeper()
+	}
 	return s
 }
 
@@ -134,29 +148,133 @@ func (s *Service) Close() {
 func (s *Service) runWorker(ch <-chan emailJob, tier int, pacing time.Duration) {
 	defer s.wg.Done()
 	for job := range ch {
-		s.deliverSMTPJob(job, tier)
+		s.deliverJob(job, tier)
 		if pacing > 0 {
 			time.Sleep(pacing)
 		}
 	}
 }
 
-func (s *Service) deliverSMTPJob(job emailJob, tier int) {
-	maxAttempts := 1
+func (s *Service) runOutboxSweeper() {
+	defer s.wg.Done()
+	select {
+	case <-s.stopCh:
+		return
+	case <-time.After(3 * time.Second):
+	}
+	s.sweepOutboxOnce()
+
+	ticker := time.NewTicker(20 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.stopCh:
+			return
+		case <-ticker.C:
+			s.sweepOutboxOnce()
+		}
+	}
+}
+
+func (s *Service) sweepOutboxOnce() {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	rows, err := s.pool.Query(ctx, `
+		WITH due AS (
+			SELECT id
+			FROM notifications
+			WHERE delivery_status = 'QUEUED'
+			  AND provider IN ('azure', 'smtp')
+			  AND next_attempt_at <= NOW()
+			  AND attempts < max_attempts
+			  AND (attempts > 0 OR created_at < NOW() - INTERVAL '15 seconds')
+			ORDER BY priority ASC, next_attempt_at ASC, created_at ASC
+			LIMIT 25
+			FOR UPDATE SKIP LOCKED
+		)
+		UPDATE notifications n
+		SET next_attempt_at = NOW() + INTERVAL '2 minutes'
+		FROM due
+		WHERE n.id = due.id
+		RETURNING n.id, n.recipient_email, n.subject, n.body_text, COALESCE(n.body_html, ''), n.template_key, n.provider, n.priority
+	`)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var job emailJob
+		var tplKey string
+		if err := rows.Scan(&job.notificationID, &job.recipient, &job.subject, &job.textBody, &job.htmlBody, &tplKey, &job.provider, &job.priority); err != nil {
+			continue
+		}
+		job.key = TemplateKey(tplKey)
+		s.enqueueJob(job)
+	}
+}
+
+func (s *Service) enqueueJob(job emailJob) {
+	switch job.priority {
+	case 1:
+		select {
+		case s.highPriorityCh <- job:
+		case <-s.stopCh:
+		default:
+			go s.deliverJob(job, 1)
+		}
+	case 2:
+		select {
+		case s.txPriorityCh <- job:
+		case <-s.stopCh:
+		default:
+			go s.deliverJob(job, 2)
+		}
+	default:
+		select {
+		case s.bulkPriorityCh <- job:
+		case <-s.stopCh:
+		default:
+			go func(j emailJob) {
+				select {
+				case s.bulkPriorityCh <- j:
+				case <-s.stopCh:
+				}
+			}(job)
+		}
+	}
+}
+
+func (s *Service) deliverJob(job emailJob, tier int) {
+	maxQuickAttempts := 1
 	switch tier {
 	case 1:
-		maxAttempts = 3
+		maxQuickAttempts = 3
 	case 2:
-		maxAttempts = 2
+		maxQuickAttempts = 2
 	case 3:
-		maxAttempts = 2
+		maxQuickAttempts = 2
 	}
 
 	var lastErr error
-	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		if err := s.sendSMTPWithTimeout(job.recipient, job.subject, job.textBody, job.htmlBody, 6*time.Second); err != nil {
-			lastErr = err
-			if attempt < maxAttempts {
+	for attempt := 1; attempt <= maxQuickAttempts; attempt++ {
+		var sendErr error
+		if job.provider == "azure" {
+			if s.azure == nil {
+				sendErr = fmt.Errorf("azure mailer not configured")
+			} else {
+				reqCtx, reqCancel := context.WithTimeout(context.Background(), 12*time.Second)
+				sendErr = s.azure.sendMail(reqCtx, job.recipient, job.subject, job.textBody, job.htmlBody)
+				reqCancel()
+			}
+		} else {
+			sendErr = s.sendSMTPWithTimeout(job.recipient, job.subject, job.textBody, job.htmlBody, 6*time.Second)
+		}
+
+		if sendErr != nil {
+			lastErr = sendErr
+			if attempt < maxQuickAttempts {
 				backoff := time.Duration(attempt) * 350 * time.Millisecond
 				if tier == 3 {
 					backoff = 750 * time.Millisecond
@@ -174,10 +292,20 @@ func (s *Service) deliverSMTPJob(job emailJob, tier int) {
 
 	if lastErr != nil {
 		msg := lastErr.Error()
-		s.logger.Error("smtp send failed", "template", job.key, "recipient", job.recipient, "tier", tier, "error", lastErr)
+		s.logger.Error("email send failed", "provider", job.provider, "template", job.key, "recipient", job.recipient, "tier", tier, "error", lastErr)
 		if job.notificationID != uuid.Nil {
 			_, _ = s.pool.Exec(ctx, `
-				UPDATE notifications SET delivery_status = 'FAILED', error_message = $2 WHERE id = $1
+				UPDATE notifications
+				SET attempts = attempts + 1,
+				    error_message = $2,
+				    delivery_status = CASE WHEN attempts + 1 >= max_attempts THEN 'FAILED' ELSE 'QUEUED' END,
+				    next_attempt_at = CASE
+				        WHEN attempts + 1 = 1 THEN NOW() + INTERVAL '30 seconds'
+				        WHEN attempts + 1 = 2 THEN NOW() + INTERVAL '2 minutes'
+				        WHEN attempts + 1 = 3 THEN NOW() + INTERVAL '10 minutes'
+				        ELSE NOW() + INTERVAL '30 minutes'
+				    END
+				WHERE id = $1
 			`, job.notificationID, msg)
 		}
 		return
@@ -186,7 +314,12 @@ func (s *Service) deliverSMTPJob(job emailJob, tier int) {
 	now := time.Now().UTC()
 	if job.notificationID != uuid.Nil {
 		_, _ = s.pool.Exec(ctx, `
-			UPDATE notifications SET delivery_status = 'SENT', sent_at = $2 WHERE id = $1
+			UPDATE notifications
+			SET delivery_status = 'SENT',
+			    attempts = attempts + 1,
+			    error_message = NULL,
+			    sent_at = $2
+			WHERE id = $1
 		`, job.notificationID, now)
 	}
 }
@@ -196,67 +329,35 @@ func (s *Service) SendTemplate(ctx context.Context, recipientEmail, recipientNam
 	metaBytes, _ := json.Marshal(vars)
 	cleanEmail := strings.ToLower(strings.TrimSpace(recipientEmail))
 
-	provider := s.cfg.EmailProvider
-	if provider != "smtp" {
-		provider = "console"
-	}
+	provider := strings.ToLower(strings.TrimSpace(s.cfg.EmailProvider))
+	azureReady := provider == "azure" && s.azure != nil
+	smtpReady := provider == "smtp" && s.cfg.SMTPHost != "" && s.cfg.SMTPFromEmail != ""
 
-	if provider == "smtp" && s.cfg.SMTPHost != "" && s.cfg.SMTPFromEmail != "" {
+	if azureReady || smtpReady {
+		tier := classifyTemplatePriority(key)
 		var notifID uuid.UUID
 		err := s.pool.QueryRow(ctx, `
 			INSERT INTO notifications (
 				recipient_email, recipient_name, template_key, subject, body_text, body_html,
-				provider, delivery_status, metadata
-			) VALUES ($1, $2, $3, $4, $5, $6, 'smtp', 'QUEUED', $7)
+				provider, delivery_status, priority, attempts, max_attempts, next_attempt_at, metadata
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, 'QUEUED', $8, 0, 5, NOW(), $9)
 			RETURNING id
-		`, cleanEmail, recipientName, string(key), subject, textBody, htmlBody, metaBytes).Scan(&notifID)
+		`, cleanEmail, recipientName, string(key), subject, textBody, htmlBody, provider, tier, metaBytes).Scan(&notifID)
 		if err != nil {
 			s.logger.Error("failed to persist queued notification", "error", err)
 		}
 
-		tier := classifyTemplatePriority(key)
-		job := emailJob{
+		s.enqueueJob(emailJob{
 			notificationID: notifID,
 			recipient:      cleanEmail,
 			subject:        subject,
 			textBody:       textBody,
 			htmlBody:       htmlBody,
 			key:            key,
+			provider:       provider,
 			priority:       tier,
-		}
-
-		switch tier {
-		case 1:
-			select {
-			case s.highPriorityCh <- job:
-				return SendResult{Provider: "smtp", DeliveryStatus: "QUEUED"}
-			default:
-				go s.deliverSMTPJob(job, 1)
-				return SendResult{Provider: "smtp", DeliveryStatus: "QUEUED"}
-			}
-		case 2:
-			select {
-			case s.txPriorityCh <- job:
-				return SendResult{Provider: "smtp", DeliveryStatus: "QUEUED"}
-			default:
-				go s.deliverSMTPJob(job, 2)
-				return SendResult{Provider: "smtp", DeliveryStatus: "QUEUED"}
-			}
-		default:
-			select {
-			case s.bulkPriorityCh <- job:
-				return SendResult{Provider: "smtp", DeliveryStatus: "QUEUED"}
-			default:
-				// Enqueue asynchronously into bulk channel to avoid slamming SMTP with unbounded goroutines.
-				go func(j emailJob) {
-					select {
-					case s.bulkPriorityCh <- j:
-					case <-s.stopCh:
-					}
-				}(job)
-				return SendResult{Provider: "smtp", DeliveryStatus: "QUEUED"}
-			}
-		}
+		})
+		return SendResult{Provider: provider, DeliveryStatus: "QUEUED"}
 	}
 
 	// Console dev mode: never claim an email was sent when it was only logged locally.

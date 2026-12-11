@@ -24,10 +24,12 @@ Authoritative Go REST API backend for the **All-India Innovation Code Challenge*
   - Generates downloadable PDFs (`GET /api/v1/registrations/{id}/pdf`) with embedded company logo ([pmrglogo1.png](internal/services/assets/pmrglogo1.png)), `TAX INVOICE` / `OFFICIAL PAYMENT RECEIPT` classification, `INV-<REG_CODE>`, SAC code, Supplier GSTIN/Address/State, Place of Supply, automatic **CGST+SGST** (intra-state) vs **IGST** (inter-state) breakdown, settlement refs, and squad roster.
 - **Payment Processing**
   - Supports development payment simulator (`dummy`, strictly blocked when `APP_ENV=production`) and **Cashfree** order creation, status verification, HMAC webhook verification, idempotency keys, and Admin reconciliation.
-- **3-Tier Priority Email Engine (`internal/notifications/service.go`)**
-  - **Tier 1 (3 workers, 3 attempts):** OTP verification, password reset alerts, finance mismatch/webhook alerts.
-  - **Tier 2 (2 workers, 2 attempts):** Payment receipts, confirmed registrations, payment unlock notices, application acknowledgements, submission receipts, inquiry alerts.
-  - **Tier 3 (1 paced worker @ 150ms interval):** Seat priority invitations, announcements, reminders, and expiry updates (prevents SMTP rate-limit throttling on free-tier relays like Brevo/Resend).
+- **3-Tier Priority Email & Durable Outbox Engine (`internal/notifications/service.go`, `azure.go`)**
+  - Supports **`EMAIL_PROVIDER=azure`** (Microsoft Graph OAuth2 `sendMail` via `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `MAIL_SENDER`), **`smtp`** (StartTLS Port `587`), and **`console`** (local dev).
+  - **PostgreSQL Transactional Outbox Sweeper:** Persists every email (`priority`, `attempts`, `max_attempts`, `next_attempt_at`) and automatically recovers/retries missed or throttled emails across restarts.
+  - **Tier 1 (3 workers, 3 quick attempts):** OTP verification, password reset alerts, finance mismatch/webhook alerts.
+  - **Tier 2 (2 workers, 2 quick attempts):** Payment receipts, confirmed registrations, payment unlock notices, application acknowledgements, submission receipts, inquiry alerts.
+  - **Tier 3 (1 paced worker @ 150ms interval):** Seat priority invitations, announcements, reminders, and expiry updates.
 
 ---
 

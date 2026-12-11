@@ -69,13 +69,17 @@ type Config struct {
 	CashfreeWebhookSecret       string
 	CashfreeEnv                 string
 
-	EmailProvider  string
-	SMTPHost       string
-	SMTPPort       int
-	SMTPUsername   string
-	SMTPPassword   string
-	SMTPFromEmail  string
-	SMTPFromName   string
+	EmailProvider     string
+	SMTPHost          string
+	SMTPPort          int
+	SMTPUsername      string
+	SMTPPassword      string
+	SMTPFromEmail     string
+	SMTPFromName      string
+	AzureTenantID     string
+	AzureClientID     string
+	AzureClientSecret string
+	MailSender        string
 
 	BootstrapAdminEmail    string
 	BootstrapAdminPassword string
@@ -162,6 +166,10 @@ func Load() (*Config, error) {
 		SMTPPassword:           strings.TrimSpace(os.Getenv("SMTP_PASSWORD")),
 		SMTPFromEmail:          strings.TrimSpace(os.Getenv("SMTP_FROM_EMAIL")),
 		SMTPFromName:           strings.TrimSpace(os.Getenv("SMTP_FROM_NAME")),
+		AzureTenantID:          strings.TrimSpace(os.Getenv("AZURE_TENANT_ID")),
+		AzureClientID:          strings.TrimSpace(os.Getenv("AZURE_CLIENT_ID")),
+		AzureClientSecret:      strings.TrimSpace(os.Getenv("AZURE_CLIENT_SECRET")),
+		MailSender:             getEnv("MAIL_SENDER", strings.TrimSpace(os.Getenv("SMTP_FROM_EMAIL"))),
 		BootstrapAdminEmail:    strings.TrimSpace(os.Getenv("BOOTSTRAP_ADMIN_EMAIL")),
 		BootstrapAdminPassword: strings.TrimSpace(os.Getenv("BOOTSTRAP_ADMIN_PASSWORD")),
 		BootstrapAdminName:     strings.TrimSpace(os.Getenv("BOOTSTRAP_ADMIN_NAME")),
@@ -178,6 +186,12 @@ func Load() (*Config, error) {
 
 	if len(missing) > 0 {
 		return nil, fmt.Errorf("missing or invalid required environment variables: %s", strings.Join(missing, ", "))
+	}
+
+	if cfg.EmailProvider == "azure" {
+		if cfg.AzureTenantID == "" || cfg.AzureClientID == "" || cfg.AzureClientSecret == "" || cfg.MailSender == "" {
+			return nil, fmt.Errorf("configuration error: EMAIL_PROVIDER=azure requires AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET, and MAIL_SENDER")
+		}
 	}
 
 	if isProd {
