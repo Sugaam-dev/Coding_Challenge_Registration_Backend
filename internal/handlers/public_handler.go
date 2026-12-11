@@ -7,6 +7,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/pmrg/code-for-society/backend/internal/httputil"
+	"github.com/pmrg/code-for-society/backend/internal/models"
 	"github.com/pmrg/code-for-society/backend/internal/notifications"
 	"github.com/pmrg/code-for-society/backend/internal/services"
 )
@@ -121,17 +122,27 @@ func (h *PublicHandler) SubmitContact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h.notif != nil {
-		target := h.fallbackAdmin
+		var contactEmail string
 		if ev, evErr := h.eventSvc.GetPrimaryEvent(r.Context()); evErr == nil && ev.ContactEmail != nil && strings.TrimSpace(*ev.ContactEmail) != "" {
-			target = strings.TrimSpace(*ev.ContactEmail)
+			contactEmail = strings.TrimSpace(*ev.ContactEmail)
 		}
-		if target != "" {
-			_ = h.notif.SendTemplate(r.Context(), target, "Admin", notifications.TplAdminInquiryAlert, map[string]string{
+		extras := []string{contactEmail}
+		if contactEmail == "" && h.fallbackAdmin != "" {
+			extras = append(extras, h.fallbackAdmin)
+		}
+		h.notif.NotifyAdminsByRoles(
+			r.Context(),
+			[]string{string(models.RoleSuperAdmin), string(models.RoleEventManager)},
+			extras,
+			contactEmail != "",
+			notifications.TplAdminInquiryAlert,
+			map[string]string{
+				"sender_name":  name,
 				"sender_email": email,
 				"subject":      subject,
 				"message":      message,
-			})
-		}
+			},
+		)
 	}
 	httputil.JSON(w, http.StatusCreated, map[string]string{"message": "Your message has been recorded for PMRG Solutions."})
 }

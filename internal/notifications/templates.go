@@ -314,18 +314,19 @@ func renderTemplate(key TemplateKey, name string, vars map[string]string, fronte
 		ctaURL = baseURL + "/dashboard"
 
 	case TplAdminInquiryAlert:
+		senderName := get("sender_name", "Participant")
 		sender := get("sender_email", "unknown")
 		subj := get("subject", "Inquiry")
 		msg := get("message", "")
 		subject = fmt.Sprintf("[Admin Alert] New Contact Inquiry: %s", subj)
-		textBody = fmt.Sprintf("New contact inquiry from %s (%s):\n\nSubject: %s\n\n%s\n\nManage in %s/admin", name, sender, subj, msg, baseURL)
+		textBody = fmt.Sprintf("Hello %s,\n\nNew contact inquiry from %s (%s):\n\nSubject: %s\n\n%s\n\nManage in %s/admin", name, senderName, sender, subj, msg, baseURL)
 		badge = "ADMIN INQUIRY ALERT"
 		badgeColor = "#4263FF"
 		heading = "New Contact Inquiry Received"
 		bodyHTML = fmt.Sprintf(`
 			<p style="margin:0 0 12px;color:#AAB4C8;font-size:14px;"><strong style="color:#FFFFFF;">From:</strong> %s (%s)</p>
 			<p style="margin:0 0 12px;color:#AAB4C8;font-size:14px;"><strong style="color:#FFFFFF;">Subject:</strong> %s</p>
-			<p style="margin:0;color:#AAB4C8;font-size:14px;white-space:pre-line;">%s</p>`, esc(name), esc(sender), esc(subj), esc(msg))
+			<p style="margin:0;color:#AAB4C8;font-size:14px;white-space:pre-line;">%s</p>`, esc(senderName), esc(sender), esc(subj), esc(msg))
 		ctaLabel = "Open Admin Console"
 		ctaURL = baseURL + "/admin"
 
@@ -342,6 +343,146 @@ func renderTemplate(key TemplateKey, name string, vars map[string]string, fronte
 			<p style="margin:0;color:#FCA5A5;font-size:14px;">%s</p>`, esc(ord), esc(details))
 		ctaLabel = "Inspect in Admin Console"
 		ctaURL = baseURL + "/admin"
+
+	case TplApplicationWaitlisted:
+		code := get("registration_code", "-")
+		note := get("note", "")
+		subject = fmt.Sprintf("Application Waitlisted (%s) - All-India Innovation Code Challenge", code)
+		textBody = fmt.Sprintf("Hello %s,\n\nYour application %s is currently on the priority waitlist for this cohort. No payment is due right now; we will notify you if a slot opens.\n%s\nView status at %s/dashboard\n\n- PMRG Solutions", name, code, note, baseURL)
+		badge = "PRIORITY WAITLIST"
+		badgeColor = "#F59E0B"
+		heading = "Your Application Is on the Waitlist"
+		bodyHTML = fmt.Sprintf(`
+			<p style="margin:0 0 16px;color:#AAB4C8;font-size:15px;line-height:1.6;">Hello <strong style="color:#FFFFFF;">%s</strong>,</p>
+			<p style="margin:0 0 14px;color:#AAB4C8;font-size:15px;line-height:1.6;">Your registration <strong style="color:#00D4FF;">%s</strong> has been placed on our <strong style="color:#FFFFFF;">Priority Waitlist</strong>. No payment is due while waitlisted—we will notify you promptly if a cohort seat opens.</p>
+			%s`, esc(name), esc(code),
+			func() string {
+				if note == "" {
+					return ""
+				}
+				return fmt.Sprintf(`<p style="margin:0;color:#8E9BB5;font-size:13px;">Organiser Note: %s</p>`, esc(note))
+			}())
+		ctaLabel = "View Application Status"
+		ctaURL = baseURL + "/dashboard"
+
+	case TplApplicationRejected:
+		code := get("registration_code", "-")
+		note := get("note", "")
+		subject = fmt.Sprintf("Application Update (%s) - All-India Innovation Code Challenge", code)
+		textBody = fmt.Sprintf("Hello %s,\n\nThank you for applying to the All-India Innovation Code Challenge (%s). After cohort screening, your application was not selected for this batch. No registration fee (Rs. 0) was charged.\n%s\n\n- PMRG Solutions", name, code, note)
+		badge = "APPLICATION UPDATE"
+		badgeColor = "#94A3B8"
+		heading = "Application Not Selected This Cohort"
+		bodyHTML = fmt.Sprintf(`
+			<p style="margin:0 0 16px;color:#AAB4C8;font-size:15px;line-height:1.6;">Hello <strong style="color:#FFFFFF;">%s</strong>,</p>
+			<p style="margin:0 0 14px;color:#AAB4C8;font-size:15px;line-height:1.6;">Thank you for submitting application <strong style="color:#FFFFFF;">%s</strong>. After screening this cohort's initial submissions, your entry was not selected to advance to payment. <strong style="color:#FFFFFF;">₹0 was charged</strong> and no fee is due.</p>
+			%s`, esc(name), esc(code),
+			func() string {
+				if note == "" {
+					return ""
+				}
+				return fmt.Sprintf(`<p style="margin:0;color:#8E9BB5;font-size:13px;">Organiser Note: %s</p>`, esc(note))
+			}())
+		ctaLabel = "View Dashboard"
+		ctaURL = baseURL + "/dashboard"
+
+	case TplRoundResultWaitlisted:
+		round := get("round_number", "1")
+		code := get("registration_code", "-")
+		feedback := get("feedback", "")
+		subject = fmt.Sprintf("Round %s Review Update (%s) - Waitlisted", round, code)
+		textBody = fmt.Sprintf("Hello %s,\n\nYour Round %s submission (%s) has been placed on the waitlist. We will notify you if additional slots open.\n%s\nView status at %s/dashboard\n\n- PMRG Solutions", name, round, code, feedback, baseURL)
+		badge = fmt.Sprintf("ROUND %s WAITLIST", esc(round))
+		badgeColor = "#F59E0B"
+		heading = "Your Submission Is Waitlisted"
+		bodyHTML = fmt.Sprintf(`
+			<p style="margin:0 0 16px;color:#AAB4C8;font-size:15px;line-height:1.6;">Hello <strong style="color:#FFFFFF;">%s</strong>,</p>
+			<p style="margin:0 0 14px;color:#AAB4C8;font-size:15px;line-height:1.6;">Following Round %s judging for <strong style="color:#00D4FF;">%s</strong>, your team has been placed on the <strong style="color:#FFFFFF;">Waitlist</strong>. You will be notified immediately if an advancement slot opens.</p>
+			%s`, esc(name), esc(round), esc(code),
+			func() string {
+				if feedback == "" {
+					return ""
+				}
+				return fmt.Sprintf(`<p style="margin:0;color:#8E9BB5;font-size:13px;">Reviewer Feedback: %s</p>`, esc(feedback))
+			}())
+		ctaLabel = "Open Dashboard"
+		ctaURL = baseURL + "/dashboard"
+
+	case TplRoundResultNotSelected:
+		round := get("round_number", "1")
+		code := get("registration_code", "-")
+		title := get("title", "")
+		score := get("score", "")
+		feedback := get("feedback", "")
+		stageLabel := "Round 1 Pitch"
+		nextLabel := "Round 2"
+		if round == "2" {
+			stageLabel = "Round 2 Prototype & Demo"
+			nextLabel = "Grand Finale (Round 3)"
+		}
+		subject = fmt.Sprintf("Round %s Evaluation Update (%s) - All-India Innovation Code Challenge", round, code)
+		textBody = fmt.Sprintf("Hello %s,\n\nThank you for submitting \"%s\" for %s (%s). After judging, your team was not selected to advance to %s.\n%s%s\nYour confirmed participation record and invoice remain available at %s/dashboard\n\n- PMRG Solutions",
+			name, title, stageLabel, code, nextLabel,
+			func() string { if score != "" { return "Score: " + score + "/100\n" }; return "" }(),
+			func() string { if feedback != "" { return "Reviewer Feedback: " + feedback + "\n" }; return "" }(),
+			baseURL)
+		badge = fmt.Sprintf("ROUND %s EVALUATION", esc(round))
+		badgeColor = "#94A3B8"
+		heading = fmt.Sprintf("Thank You for Participating in %s", stageLabel)
+		bodyHTML = fmt.Sprintf(`
+			<p style="margin:0 0 16px;color:#AAB4C8;font-size:15px;line-height:1.6;">Hello <strong style="color:#FFFFFF;">%s</strong>,</p>
+			<p style="margin:0 0 14px;color:#AAB4C8;font-size:15px;line-height:1.6;">Thank you for your effort on <strong style="color:#FFFFFF;">%s</strong> (<span style="color:#00D4FF;">%s</span>) in <strong style="color:#FFFFFF;">%s</strong>. While your entry was not selected to advance to <strong style="color:#FFFFFF;">%s</strong>, your submission record and official confirmation invoice remain saved in your dashboard.</p>
+			%s%s`,
+			esc(name), esc(title), esc(code), stageLabel, nextLabel,
+			func() string {
+				if score == "" {
+					return ""
+				}
+				return fmt.Sprintf(`<p style="margin:0 0 8px;color:#D8E2F8;font-size:13px;"><strong>Evaluation Score:</strong> %s / 100</p>`, esc(score))
+			}(),
+			func() string {
+				if feedback == "" {
+					return ""
+				}
+				return fmt.Sprintf(`<p style="margin:0;color:#8E9BB5;font-size:13px;"><strong>Reviewer Feedback:</strong> %s</p>`, esc(feedback))
+			}())
+		ctaLabel = "View Evaluation Summary"
+		ctaURL = baseURL + "/dashboard"
+
+	case TplWinnerAnnouncement:
+		code := get("registration_code", "-")
+		chTitle := get("challenge_title", "All-India Innovation Code Challenge")
+		score := get("score", "")
+		feedback := get("feedback", "")
+		subject = fmt.Sprintf("Congratulations! Winner Announced (%s) - All-India Innovation Code Challenge", code)
+		textBody = fmt.Sprintf("Hello %s,\n\nCongratulations! Team %s has been selected as an Official Winner in %s.\n%s%s\nOur team will coordinate prize verification shortly. Check your status at %s/dashboard\n\n- PMRG Solutions",
+			name, code, chTitle,
+			func() string { if score != "" { return "Score: " + score + "/100\n" }; return "" }(),
+			func() string { if feedback != "" { return "Jury Remarks: " + feedback + "\n" }; return "" }(),
+			baseURL)
+		badge = "OFFICIAL WINNER"
+		badgeColor = "#10B981"
+		heading = "Congratulations — Challenge Winner!"
+		bodyHTML = fmt.Sprintf(`
+			<p style="margin:0 0 16px;color:#AAB4C8;font-size:15px;line-height:1.6;">Hello <strong style="color:#FFFFFF;">%s</strong>,</p>
+			<p style="margin:0 0 14px;color:#AAB4C8;font-size:15px;line-height:1.6;">Congratulations! Entry <strong style="color:#00D4FF;">%s</strong> has been selected as an <strong style="color:#10B981;">Official Winner</strong> for <strong style="color:#FFFFFF;">%s</strong>.</p>
+			%s%s
+			<p style="margin:14px 0 0;color:#8E9BB5;font-size:13px;">The PMRG organising committee will reach out shortly with prize distribution and verification steps.</p>`,
+			esc(name), esc(code), esc(chTitle),
+			func() string {
+				if score == "" {
+					return ""
+				}
+				return fmt.Sprintf(`<p style="margin:0 0 8px;color:#D8E2F8;font-size:13px;"><strong>Final Score:</strong> %s / 100</p>`, esc(score))
+			}(),
+			func() string {
+				if feedback == "" {
+					return ""
+				}
+				return fmt.Sprintf(`<p style="margin:0;color:#8E9BB5;font-size:13px;"><strong>Jury Remarks:</strong> %s</p>`, esc(feedback))
+			}())
+		ctaLabel = "Open Winner Portal"
+		ctaURL = baseURL + "/dashboard"
 
 	default:
 		// Covers TplEventAnnouncement and any future custom announcements

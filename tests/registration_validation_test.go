@@ -1,6 +1,7 @@
 package tests
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/pmrg/code-for-society/backend/internal/services"
@@ -49,7 +50,12 @@ func TestRegistrationTeamValidationRules(t *testing.T) {
 		in := &services.SubmitRegistrationInput{
 			RegistrationType: "team_2",
 			ChallengeSlug:    "medicine",
-			TeamInfo:         services.TeamInfoInput{TeamName: "CivicPulse"},
+			TeamInfo: services.TeamInfoInput{
+				TeamName:           "CivicPulse",
+				PrimaryLanguages:   []string{"Go", "TypeScript"},
+				TechnicalSkills:    []string{"REST APIs", "PostgreSQL"},
+				TechnicalInterests: "Offline-first primary clinic triage platform with local inference and sync.",
+			},
 			Participants:     []services.ParticipantInput{validLeader, validMember2},
 			ConsentAccurate:  true,
 			ConsentRules:     true,
@@ -111,6 +117,65 @@ func TestRegistrationTeamValidationRules(t *testing.T) {
 		errs := svc.ValidateRegistrationInput(in, "aarav@example.com")
 		if _, ok := errs["consent"]; !ok {
 			t.Fatalf("expected consent error, got %+v", errs)
+		}
+	})
+
+	t.Run("solution approach under 40 or over 2000 characters is rejected", func(t *testing.T) {
+		tooShort := &services.SubmitRegistrationInput{
+			RegistrationType: "solo",
+			ChallengeSlug:    "medicine",
+			TeamInfo:         services.TeamInfoInput{TechnicalInterests: "Too short"},
+			Participants:     []services.ParticipantInput{validLeader},
+			ConsentAccurate:  true,
+			ConsentRules:     true,
+			ConsentTerms:     true,
+			ConsentPrivacy:   true,
+		}
+		errsShort := svc.ValidateRegistrationInput(tooShort, "aarav@example.com")
+		if _, ok := errsShort["team_info.technical_interests"]; !ok {
+			t.Fatalf("expected min length error for technical_interests, got %+v", errsShort)
+		}
+
+		tooLong := &services.SubmitRegistrationInput{
+			RegistrationType: "solo",
+			ChallengeSlug:    "medicine",
+			TeamInfo:         services.TeamInfoInput{TechnicalInterests: strings.Repeat("a", 2001)},
+			Participants:     []services.ParticipantInput{validLeader},
+			ConsentAccurate:  true,
+			ConsentRules:     true,
+			ConsentTerms:     true,
+			ConsentPrivacy:   true,
+		}
+		errsLong := svc.ValidateRegistrationInput(tooLong, "aarav@example.com")
+		if _, ok := errsLong["team_info.technical_interests"]; !ok {
+			t.Fatalf("expected max length error for technical_interests, got %+v", errsLong)
+		}
+	})
+
+	t.Run("missing languages/skills and oversized participant fields are rejected", func(t *testing.T) {
+		badLeader := validLeader
+		badLeader.CurrentYearOfStudy = strings.Repeat("3", 41)
+		in := &services.SubmitRegistrationInput{
+			RegistrationType: "solo",
+			ChallengeSlug:    "medicine",
+			TeamInfo: services.TeamInfoInput{
+				TechnicalInterests: "Offline-first primary clinic triage platform with local inference and sync.",
+			},
+			Participants:    []services.ParticipantInput{badLeader},
+			ConsentAccurate: true,
+			ConsentRules:    true,
+			ConsentTerms:    true,
+			ConsentPrivacy:  true,
+		}
+		errs := svc.ValidateRegistrationInput(in, "aarav@example.com")
+		if _, ok := errs["team_info.primary_languages"]; !ok {
+			t.Fatalf("expected primary_languages error, got %+v", errs)
+		}
+		if _, ok := errs["team_info.technical_skills"]; !ok {
+			t.Fatalf("expected technical_skills error, got %+v", errs)
+		}
+		if _, ok := errs["participants[0].current_year_of_study"]; !ok {
+			t.Fatalf("expected current_year_of_study max length error, got %+v", errs)
 		}
 	})
 }

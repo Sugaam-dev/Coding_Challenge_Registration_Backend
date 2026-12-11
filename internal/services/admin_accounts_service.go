@@ -51,6 +51,92 @@ type UserRegistrationPreview struct {
 	SubmissionsCount   int       `json:"submissions_count"`
 }
 
+type AdminUserFullDetail struct {
+	User                AdminUserAccountSummary    `json:"user"`
+	Email               string                     `json:"email"`
+	FullName            string                     `json:"full_name"`
+	Phone               string                     `json:"phone"`
+	EmailVerified       bool                       `json:"email_verified"`
+	FailedLoginAttempts int                        `json:"failed_login_attempts"`
+	LockedUntil         *time.Time                 `json:"locked_until,omitempty"`
+	UpdatedAt           time.Time                  `json:"updated_at"`
+	RegistrationsLed    []UserRegistrationPreview  `json:"registrations_led"`
+	ParticipantProfiles []UserParticipantRecord    `json:"participant_profiles"`
+	Payments            []UserPaymentRecord        `json:"payments"`
+	Submissions         []UserSubmissionRecord     `json:"submissions"`
+	Sessions            []UserSessionRecord        `json:"sessions"`
+}
+
+type UserParticipantRecord struct {
+	ID                  uuid.UUID `json:"id"`
+	RegistrationID      uuid.UUID `json:"registration_id"`
+	RegistrationCode    string    `json:"registration_code"`
+	RegistrationType    string    `json:"registration_type"`
+	TeamName            string    `json:"team_name"`
+	RegistrationStatus  string    `json:"registration_status"`
+	IsTeamLeader        bool      `json:"is_team_leader"`
+	FullName            string    `json:"full_name"`
+	Email               string    `json:"email"`
+	Phone               string    `json:"phone"`
+	ParticipantCategory string    `json:"participant_category"`
+	CollegeName         string    `json:"college_name,omitempty"`
+	Degree              string    `json:"degree,omitempty"`
+	Branch              string    `json:"branch,omitempty"`
+	CurrentYearOfStudy  string    `json:"current_year_of_study,omitempty"`
+	GraduationYear      *int      `json:"graduation_year,omitempty"`
+	CollegeCity         string    `json:"college_city,omitempty"`
+	CollegeState        string    `json:"college_state,omitempty"`
+	Organisation        string    `json:"organisation,omitempty"`
+	Designation         string    `json:"designation,omitempty"`
+	ExperienceYears     *float64  `json:"experience_years,omitempty"`
+	IndustryDomain      string    `json:"industry_domain,omitempty"`
+	CurrentOccupation   string    `json:"current_occupation,omitempty"`
+	PrimarySkills       []string  `json:"primary_skills,omitempty"`
+	TechnicalBackground string    `json:"technical_background,omitempty"`
+	PortfolioURL        string    `json:"portfolio_url,omitempty"`
+	GitHubURL           string    `json:"github_url,omitempty"`
+	LinkedInURL         string    `json:"linkedin_url,omitempty"`
+	City                string    `json:"city"`
+	State               string    `json:"state"`
+	Country             string    `json:"country"`
+	CreatedAt           time.Time `json:"created_at"`
+}
+
+type UserPaymentRecord struct {
+	ID               uuid.UUID  `json:"id"`
+	RegistrationCode string     `json:"registration_code"`
+	OrderID          string     `json:"order_id"`
+	TransactionID    string     `json:"transaction_id,omitempty"`
+	Amount           int        `json:"amount"`
+	Currency         string     `json:"currency"`
+	Provider         string     `json:"provider"`
+	PaymentStage     string     `json:"payment_stage"`
+	PaymentStatus    string     `json:"payment_status"`
+	VerifiedAt       *time.Time `json:"verified_at,omitempty"`
+	CreatedAt        time.Time  `json:"created_at"`
+}
+
+type UserSubmissionRecord struct {
+	ID               uuid.UUID `json:"id"`
+	RegistrationCode string    `json:"registration_code"`
+	RoundNumber      int       `json:"round_number"`
+	Title            string    `json:"title"`
+	ReviewStatus     string    `json:"review_status"`
+	Score            *int      `json:"score,omitempty"`
+	SubmittedAt      time.Time `json:"submitted_at"`
+}
+
+type UserSessionRecord struct {
+	ID            uuid.UUID  `json:"id"`
+	IPAddress     string     `json:"ip_address"`
+	UserAgent     string     `json:"user_agent"`
+	CreatedAt     time.Time  `json:"created_at"`
+	LastActivity  time.Time  `json:"last_activity"`
+	ExpiresAt     time.Time  `json:"expires_at"`
+	RevokedAt     *time.Time `json:"revoked_at,omitempty"`
+	RevokedReason string     `json:"revoked_reason,omitempty"`
+}
+
 type UserDeletePreview struct {
 	User                AdminUserAccountSummary   `json:"user"`
 	Registrations       []UserRegistrationPreview `json:"registrations"`
@@ -128,7 +214,7 @@ func (s *AdminService) ListUsers(ctx context.Context, search string, page, limit
 		LEFT JOIN LATERAL (
 			SELECT
 				COUNT(*) AS reg_count,
-				COUNT(*) FILTER (WHERE UPPER(r.payment_status) = 'PAID') AS paid_count
+				COUNT(*) FILTER (WHERE UPPER(r.payment_status) IN ('SUCCESS', 'PAID')) AS paid_count
 			FROM registrations r
 			WHERE r.team_leader_user_id = u.id
 		) reg_stats ON TRUE
@@ -211,7 +297,7 @@ func (s *AdminService) GetUserDeletePreview(ctx context.Context, userID uuid.UUI
 		SELECT
 			r.id,
 			r.registration_code,
-			r.challenge_slug,
+			c.slug,
 			r.registration_type,
 			COALESCE(r.team_name, ''),
 			r.registration_status,
@@ -219,6 +305,7 @@ func (s *AdminService) GetUserDeletePreview(ctx context.Context, userID uuid.UUI
 			r.total_amount,
 			(SELECT COUNT(*) FROM submissions s WHERE s.registration_id = r.id) AS sub_count
 		FROM registrations r
+		JOIN challenges c ON c.id = r.challenge_id
 		WHERE r.team_leader_user_id = $1
 		ORDER BY r.created_at DESC
 	`, userID)
@@ -245,7 +332,7 @@ func (s *AdminService) GetUserDeletePreview(ctx context.Context, userID uuid.UUI
 		}
 		regs = append(regs, r)
 		u.RegistrationsCount++
-		if strings.EqualFold(r.PaymentStatus, "PAID") {
+		if strings.EqualFold(r.PaymentStatus, "SUCCESS") || strings.EqualFold(r.PaymentStatus, "PAID") {
 			u.PaidRegistrationsCount++
 		}
 		u.SubmissionsCount += r.SubmissionsCount
@@ -709,4 +796,168 @@ func (s *AdminService) UpdateAdminAccount(ctx context.Context, targetID uuid.UUI
 		}, ip, ua)
 	}
 	return &updated, nil
+}
+
+// GetUserFullDetail returns every non-secret detail about a participant user: account security state,
+// led registrations, candidate profile records across all teams, payments, submissions, and device sessions.
+func (s *AdminService) GetUserFullDetail(ctx context.Context, userID uuid.UUID) (*AdminUserFullDetail, error) {
+	preview, err := s.GetUserDeletePreview(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+
+	var failedAttempts int
+	var lockedUntil *time.Time
+	var updatedAt time.Time
+	if err := s.pool.QueryRow(ctx, `
+		SELECT failed_login_attempts, locked_until, updated_at
+		FROM users
+		WHERE id = $1
+	`, userID).Scan(&failedAttempts, &lockedUntil, &updatedAt); err != nil {
+		return nil, err
+	}
+
+	detail := &AdminUserFullDetail{
+		User:                preview.User,
+		Email:               preview.User.Email,
+		FullName:            preview.User.FullName,
+		Phone:               preview.User.Phone,
+		EmailVerified:       preview.User.EmailVerified,
+		FailedLoginAttempts: failedAttempts,
+		LockedUntil:         lockedUntil,
+		UpdatedAt:           updatedAt,
+		RegistrationsLed:    preview.Registrations,
+		ParticipantProfiles: []UserParticipantRecord{},
+		Payments:            []UserPaymentRecord{},
+		Submissions:         []UserSubmissionRecord{},
+		Sessions:            []UserSessionRecord{},
+	}
+
+	pRows, err := s.pool.Query(ctx, `
+		SELECT
+			p.id, p.registration_id, r.registration_code, r.registration_type,
+			COALESCE(r.team_name, ''), r.registration_status, p.is_team_leader,
+			p.full_name, p.email, p.phone, p.participant_category,
+			COALESCE(p.college_name, ''), COALESCE(p.degree, ''), COALESCE(p.branch, ''),
+			COALESCE(p.current_year_of_study, ''), p.graduation_year,
+			COALESCE(p.college_city, ''), COALESCE(p.college_state, ''),
+			COALESCE(p.organisation, ''), COALESCE(p.designation, ''), p.experience_years,
+			COALESCE(p.industry_domain, ''), COALESCE(p.current_occupation, ''),
+			COALESCE(p.primary_skills::text, '[]'), COALESCE(p.technical_background, ''),
+			COALESCE(p.portfolio_url, ''), COALESCE(p.github_url, ''), COALESCE(p.linkedin_url, ''),
+			p.city, p.state, p.country, p.created_at
+		FROM participants p
+		JOIN registrations r ON r.id = p.registration_id
+		WHERE p.user_id = $1 OR LOWER(p.email) = LOWER($2)
+		ORDER BY p.created_at DESC
+	`, userID, detail.Email)
+	if err == nil {
+		for pRows.Next() {
+			var rec UserParticipantRecord
+			var skillsJSON string
+			if scanErr := pRows.Scan(
+				&rec.ID, &rec.RegistrationID, &rec.RegistrationCode, &rec.RegistrationType,
+				&rec.TeamName, &rec.RegistrationStatus, &rec.IsTeamLeader,
+				&rec.FullName, &rec.Email, &rec.Phone, &rec.ParticipantCategory,
+				&rec.CollegeName, &rec.Degree, &rec.Branch,
+				&rec.CurrentYearOfStudy, &rec.GraduationYear,
+				&rec.CollegeCity, &rec.CollegeState,
+				&rec.Organisation, &rec.Designation, &rec.ExperienceYears,
+				&rec.IndustryDomain, &rec.CurrentOccupation,
+				&skillsJSON, &rec.TechnicalBackground,
+				&rec.PortfolioURL, &rec.GitHubURL, &rec.LinkedInURL,
+				&rec.City, &rec.State, &rec.Country, &rec.CreatedAt,
+			); scanErr == nil {
+				rec.PrimarySkills = splitSkillJSON(skillsJSON)
+				detail.ParticipantProfiles = append(detail.ParticipantProfiles, rec)
+			}
+		}
+		pRows.Close()
+	}
+
+	payRows, err := s.pool.Query(ctx, `
+		SELECT p.id, r.registration_code, p.order_id, COALESCE(p.transaction_id, ''),
+		       p.amount, p.currency, p.provider, p.payment_stage, p.payment_status,
+		       p.verified_at, p.created_at
+		FROM payments p
+		JOIN registrations r ON r.id = p.registration_id
+		WHERE r.team_leader_user_id = $1
+		ORDER BY p.created_at DESC
+	`, userID)
+	if err == nil {
+		for payRows.Next() {
+			var py UserPaymentRecord
+			if scanErr := payRows.Scan(
+				&py.ID, &py.RegistrationCode, &py.OrderID, &py.TransactionID,
+				&py.Amount, &py.Currency, &py.Provider, &py.PaymentStage, &py.PaymentStatus,
+				&py.VerifiedAt, &py.CreatedAt,
+			); scanErr == nil {
+				detail.Payments = append(detail.Payments, py)
+			}
+		}
+		payRows.Close()
+	}
+
+	subRows, err := s.pool.Query(ctx, `
+		SELECT s.id, r.registration_code, s.round_number, s.title, s.review_status, s.score, s.submitted_at
+		FROM submissions s
+		JOIN registrations r ON r.id = s.registration_id
+		WHERE r.team_leader_user_id = $1
+		ORDER BY s.submitted_at DESC
+	`, userID)
+	if err == nil {
+		for subRows.Next() {
+			var sb UserSubmissionRecord
+			if scanErr := subRows.Scan(
+				&sb.ID, &sb.RegistrationCode, &sb.RoundNumber, &sb.Title, &sb.ReviewStatus, &sb.Score, &sb.SubmittedAt,
+			); scanErr == nil {
+				detail.Submissions = append(detail.Submissions, sb)
+			}
+		}
+		subRows.Close()
+	}
+
+	sessRows, err := s.pool.Query(ctx, `
+		SELECT id, COALESCE(ip_address, ''), COALESCE(user_agent, ''),
+		       created_at, last_activity, expires_at, revoked_at, COALESCE(revoked_reason, '')
+		FROM user_sessions
+		WHERE user_id = $1
+		ORDER BY last_activity DESC
+		LIMIT 20
+	`, userID)
+	if err == nil {
+		for sessRows.Next() {
+			var ss UserSessionRecord
+			if scanErr := sessRows.Scan(
+				&ss.ID, &ss.IPAddress, &ss.UserAgent,
+				&ss.CreatedAt, &ss.LastActivity, &ss.ExpiresAt, &ss.RevokedAt, &ss.RevokedReason,
+			); scanErr == nil {
+				detail.Sessions = append(detail.Sessions, ss)
+			}
+		}
+		sessRows.Close()
+	}
+
+	return detail, nil
+}
+
+func splitSkillJSON(raw string) []string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "[]" || trimmed == "null" {
+		return nil
+	}
+	trimmed = strings.TrimPrefix(trimmed, "[")
+	trimmed = strings.TrimSuffix(trimmed, "]")
+	if strings.TrimSpace(trimmed) == "" {
+		return nil
+	}
+	parts := strings.Split(trimmed, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		clean := strings.Trim(strings.TrimSpace(p), `"`)
+		if clean != "" {
+			out = append(out, clean)
+		}
+	}
+	return out
 }

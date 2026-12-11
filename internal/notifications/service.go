@@ -34,10 +34,15 @@ const (
 	TplFinaleInvitation         TemplateKey = "finale_invitation"
 	TplPasswordChanged          TemplateKey = "password_changed"
 	TplApplicationSubmitted     TemplateKey = "application_submitted"
+	TplApplicationWaitlisted    TemplateKey = "application_waitlisted"
+	TplApplicationRejected      TemplateKey = "application_rejected"
 	TplPaymentWillingnessCheck  TemplateKey = "payment_willingness_check"
 	TplPaymentUnlocked          TemplateKey = "payment_unlocked"
 	TplPaymentExpired           TemplateKey = "payment_expired"
 	TplSubmissionReceived       TemplateKey = "submission_received"
+	TplRoundResultWaitlisted    TemplateKey = "round_waitlisted"
+	TplRoundResultNotSelected   TemplateKey = "round_not_selected"
+	TplWinnerAnnouncement       TemplateKey = "winner_announcement"
 	TplAdminInquiryAlert        TemplateKey = "admin_inquiry_alert"
 	TplAdminFinanceAlert        TemplateKey = "admin_finance_alert"
 )
@@ -76,7 +81,8 @@ func classifyTemplatePriority(key TemplateKey) int {
 	case TplOTPVerification, TplPasswordChanged, TplAdminFinanceAlert:
 		return 1 // Tier 1: Critical real-time (OTP / security / finance alerts)
 	case TplPaymentSuccessful, TplRegistrationConfirmed, TplPaymentUnlocked, TplPaymentFailed,
-		TplApplicationSubmitted, TplSubmissionReceived, TplAdminInquiryAlert:
+		TplApplicationSubmitted, TplApplicationRejected, TplSubmissionReceived,
+		TplRoundResultNotSelected, TplWinnerAnnouncement, TplAdminInquiryAlert:
 		return 2 // Tier 2: Transactional receipts & direct user status changes
 	default:
 		return 3 // Tier 3: Bulk invitations, reminders, and lifecycle outreach
@@ -342,6 +348,10 @@ func (s *Service) deliverJob(job emailJob, tier int) {
 func (s *Service) SendTemplate(ctx context.Context, recipientEmail, recipientName string, key TemplateKey, vars map[string]string) SendResult {
 	subject, textBody, htmlBody := renderTemplate(key, recipientName, vars, s.cfg.FrontendURL)
 	metaBytes, _ := json.Marshal(vars)
+	if len(metaBytes) == 0 || string(metaBytes) == "null" {
+		metaBytes = []byte("{}")
+	}
+	metaJSON := string(metaBytes)
 	cleanEmail := strings.ToLower(strings.TrimSpace(recipientEmail))
 
 	provider := strings.ToLower(strings.TrimSpace(s.cfg.EmailProvider))
@@ -357,7 +367,7 @@ func (s *Service) SendTemplate(ctx context.Context, recipientEmail, recipientNam
 				provider, delivery_status, priority, attempts, max_attempts, next_attempt_at, metadata
 			) VALUES ($1, $2, $3, $4, $5, $6, $7, 'QUEUED', $8, 0, 5, NOW(), $9)
 			RETURNING id
-		`, cleanEmail, recipientName, string(key), subject, textBody, htmlBody, provider, tier, metaBytes).Scan(&notifID)
+		`, cleanEmail, recipientName, string(key), subject, textBody, htmlBody, provider, tier, metaJSON).Scan(&notifID)
 		if err != nil {
 			s.logger.Error("failed to persist queued notification", "error", err)
 		}
@@ -387,7 +397,7 @@ func (s *Service) SendTemplate(ctx context.Context, recipientEmail, recipientNam
 			recipient_email, recipient_name, template_key, subject, body_text, body_html,
 			provider, delivery_status, metadata
 		) VALUES ($1, $2, $3, $4, $5, $6, 'console', 'LOGGED_DEV', $7)
-	`, cleanEmail, recipientName, string(key), subject, textBody, htmlBody, metaBytes)
+	`, cleanEmail, recipientName, string(key), subject, textBody, htmlBody, metaJSON)
 	if err != nil {
 		s.logger.Error("failed to persist notification log", "error", err)
 	}
@@ -395,6 +405,81 @@ func (s *Service) SendTemplate(ctx context.Context, recipientEmail, recipientNam
 	return SendResult{
 		Provider:       "console",
 		DeliveryStatus: "LOGGED_DEV",
+	}
+}
+
+// NotifyAdminsByRoles delivers an alert template to every active admin in admin_users
+// matching any role in roles (plus optional extraEmails when alwaysIncludeExtras is true,
+// or as fallback if no active matching admins exist), deduplicated case-insensitively.
+func (s *Service) NotifyAdminsByRoles(
+	ctx context.Context,
+	roles []string,
+	extraEmails []string,
+	alwaysIncludeExtras bool,
+	key TemplateKey,
+	vars map[string]string,
+) {
+	if s == nil {
+		return
+	}
+
+	roleSet := make(map[string]bool, len(roles))
+	for _, r := range roles {
+		roleSet[strings.ToLower(strings.TrimSpace(r))] = true
+	}
+
+	type recipient struct {
+		email string
+		name  string
+	}
+	seen := make(map[string]bool)
+	var targets []recipient
+
+	addTarget := func(rawEmail, fullName string) {
+		em := strings.ToLower(strings.TrimSpace(rawEmail))
+		if em == "" || seen[em] {
+			return
+		}
+		seen[em] = true
+		n := strings.TrimSpace(fullName)
+		if n == "" {
+			n = "Admin"
+		}
+		targets = append(targets, recipient{email: em, name: n})
+	}
+
+	if s.pool != nil {
+		qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		rows, err := s.pool.Query(qCtx, `
+			SELECT email, COALESCE(full_name, ''), role
+			FROM admin_users
+			WHERE is_active = TRUE
+			ORDER BY created_at ASC
+		`)
+		if err == nil {
+			for rows.Next() {
+				var em, fullName, role string
+				if scanErr := rows.Scan(&em, &fullName, &role); scanErr == nil {
+					if len(roleSet) == 0 || roleSet[strings.ToLower(strings.TrimSpace(role))] {
+						addTarget(em, fullName)
+					}
+				}
+			}
+			rows.Close()
+		} else if s.logger != nil {
+			s.logger.Warn("failed to load active admins for notification fanout", "error", err)
+		}
+		cancel()
+	}
+
+	if alwaysIncludeExtras || len(targets) == 0 {
+		for _, extra := range extraEmails {
+			addTarget(extra, "Admin")
+		}
+	}
+
+	for _, t := range targets {
+		_ = s.SendTemplate(ctx, t.email, t.name, key, vars)
 	}
 }
 

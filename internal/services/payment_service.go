@@ -89,7 +89,7 @@ func (s *PaymentService) saveIdempotency(ctx context.Context, key, scope, reqHas
 		INSERT INTO idempotency_records (key, scope, request_hash, response_status, response_body, expires_at)
 		VALUES ($1, $2, $3, $4, $5, NOW() + INTERVAL '24 hours')
 		ON CONFLICT (key) DO NOTHING
-	`, key, scope, reqHash, status, b)
+	`, key, scope, reqHash, status, string(b))
 }
 
 func (s *PaymentService) CreateOrder(ctx context.Context, registrationID uuid.UUID, callerEmail, idempotencyKey, ip, ua string) (*models.Payment, error) {
@@ -254,7 +254,7 @@ func (s *PaymentService) CreateOrder(ctx context.Context, registrationID uuid.UU
 	_, err = tx.Exec(ctx, `
 		INSERT INTO payment_attempts (payment_id, registration_id, attempt_number, provider, status, request_payload, response_payload)
 		VALUES ($1, $2, (SELECT COALESCE(MAX(attempt_number), 0) + 1 FROM payment_attempts WHERE registration_id = $2), $3, 'CREATED', $4, $5)
-	`, pay.ID, registrationID, pay.Provider, reqPayload, respPayload)
+	`, pay.ID, registrationID, pay.Provider, string(reqPayload), string(respPayload))
 	if err != nil {
 		return nil, err
 	}
@@ -340,12 +340,19 @@ func (s *PaymentService) VerifyPayment(ctx context.Context, orderID, callerEmail
 func (s *PaymentService) HandleWebhook(ctx context.Context, headers map[string]string, rawBody []byte, ip, ua string) (*models.Payment, error) {
 	evt, err := s.provider.VerifyWebhookSignature(headers, rawBody)
 	if err != nil {
-		if s.notif != nil && s.cfg.BootstrapAdminEmail != "" {
-			s.notif.SendTemplate(ctx, s.cfg.BootstrapAdminEmail, "Finance Admin", notifications.TplAdminFinanceAlert, map[string]string{
-				"alert_type": "Invalid Webhook Signature",
-				"order_id":   "N/A",
-				"details":    fmt.Sprintf("Signature verification failed from IP %s: %v", ip, err),
-			})
+		if s.notif != nil {
+			s.notif.NotifyAdminsByRoles(
+				ctx,
+				[]string{string(models.RoleSuperAdmin), string(models.RoleFinanceManager)},
+				[]string{s.cfg.BootstrapAdminEmail},
+				false,
+				notifications.TplAdminFinanceAlert,
+				map[string]string{
+					"alert_type": "Invalid Webhook Signature",
+					"order_id":   "N/A",
+					"details":    fmt.Sprintf("Signature verification failed from IP %s: %v", ip, err),
+				},
+			)
 		}
 		return nil, ErrWebhookUnauthorized
 	}
@@ -394,12 +401,19 @@ func (s *PaymentService) applyPaymentStatusAtomic(ctx context.Context, orderID, 
 
 	// Verify webhook amount and currency match the authoritative database order.
 	if (expectedEvtAmount > 0 && expectedEvtAmount != expectedAmount) || (expectedEvtCurrency != "" && !strings.EqualFold(expectedEvtCurrency, currency)) {
-		if s.notif != nil && s.cfg.BootstrapAdminEmail != "" {
-			s.notif.SendTemplate(ctx, s.cfg.BootstrapAdminEmail, "Finance Admin", notifications.TplAdminFinanceAlert, map[string]string{
-				"alert_type": "Payment Amount/Currency Mismatch",
-				"order_id":   orderID,
-				"details":    fmt.Sprintf("Expected %s %d, got %s %d (actor: %s, tx: %s)", currency, expectedAmount, expectedEvtCurrency, expectedEvtAmount, actorSource, txID),
-			})
+		if s.notif != nil {
+			s.notif.NotifyAdminsByRoles(
+				ctx,
+				[]string{string(models.RoleSuperAdmin), string(models.RoleFinanceManager)},
+				[]string{s.cfg.BootstrapAdminEmail},
+				false,
+				notifications.TplAdminFinanceAlert,
+				map[string]string{
+					"alert_type": "Payment Amount/Currency Mismatch",
+					"order_id":   orderID,
+					"details":    fmt.Sprintf("Expected %s %d, got %s %d (actor: %s, tx: %s)", currency, expectedAmount, expectedEvtCurrency, expectedEvtAmount, actorSource, txID),
+				},
+			)
 		}
 		return nil, nil, ErrAmountMismatch
 	}

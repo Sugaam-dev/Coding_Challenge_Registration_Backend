@@ -531,7 +531,7 @@ func (s *EventService) UpdateEventTiers(ctx context.Context, eventID uuid.UUID, 
 			team4_fee_inr = COALESCE($5, team4_fee_inr),
 			updated_at = NOW()
 		WHERE id = $1
-	`, eventID, raw, soloFee, team2Fee, team4Fee, explicitGST)
+	`, eventID, string(raw), soloFee, team2Fee, team4Fee, explicitGST)
 	if err != nil {
 		return nil, err
 	}
@@ -569,7 +569,7 @@ func (s *EventService) UpdateEventPrizes(ctx context.Context, eventID uuid.UUID,
 			prize_pool_confirmed = COALESCE($4, prize_pool_confirmed),
 			updated_at = NOW()
 		WHERE id = $1
-	`, eventID, raw, totalINR, confirmed)
+	`, eventID, string(raw), totalINR, confirmed)
 	if err != nil {
 		return nil, err
 	}
@@ -595,7 +595,7 @@ func (s *EventService) UpdateEventTimeline(ctx context.Context, eventID uuid.UUI
 			timeline_json = $2,
 			updated_at = NOW()
 		WHERE id = $1
-	`, eventID, raw)
+	`, eventID, string(raw))
 	if err != nil {
 		return nil, err
 	}

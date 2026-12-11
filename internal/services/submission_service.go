@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -50,11 +51,21 @@ func (s *SubmissionService) UpsertParticipantSubmission(ctx context.Context, reg
 	}
 	title := strings.TrimSpace(in.Title)
 	summary := strings.TrimSpace(in.Summary)
-	if len(title) < 3 || len(title) > 200 {
+	setupNotes := strings.TrimSpace(in.SetupNotes)
+	testResults := strings.TrimSpace(in.TestResults)
+	titleLen := utf8.RuneCountInString(title)
+	summaryLen := utf8.RuneCountInString(summary)
+	if titleLen < 3 || titleLen > 200 {
 		return nil, errors.New("submission title (3-200 chars) is required")
 	}
-	if len(summary) < 20 || len(summary) > 5000 {
+	if summaryLen < 20 || summaryLen > 5000 {
 		return nil, errors.New("submission summary (20-5000 chars) is required")
+	}
+	if utf8.RuneCountInString(setupNotes) > 5000 {
+		return nil, errors.New("setup notes must be 5,000 characters or fewer")
+	}
+	if utf8.RuneCountInString(testResults) > 5000 {
+		return nil, errors.New("test results must be 5,000 characters or fewer")
 	}
 	if !IsValidHTTPURL(in.PitchURL) || !IsValidHTTPURL(in.RepoURL) || !IsValidHTTPURL(in.DemoVideoURL) || !IsValidHTTPURL(in.LiveURL) {
 		return nil, errors.New("all submission URLs must be valid http:// or https:// links")
@@ -322,25 +333,85 @@ func (s *SubmissionService) ReviewAdmin(ctx context.Context, subID, adminID uuid
 		return nil, err
 	}
 
-	var leaderEmail, teamName string
+	var leaderEmail, teamName, regCode, challengeTitle string
 	var selFee int
 	_ = s.pool.QueryRow(ctx, `
-		SELECT team_leader_email, COALESCE(team_name, ''), selection_fee_inr
-		FROM registrations WHERE id = $1
-	`, sub.RegistrationID).Scan(&leaderEmail, &teamName, &selFee)
+		SELECT r.team_leader_email, COALESCE(r.team_name, ''), r.registration_code, c.title, r.selection_fee_inr
+		FROM registrations r
+		JOIN challenges c ON c.id = r.challenge_id
+		WHERE r.id = $1
+	`, sub.RegistrationID).Scan(&leaderEmail, &teamName, &regCode, &challengeTitle, &selFee)
 
-	if leaderEmail != "" {
-		if norm == "SHORTLISTED" {
-			msg := "Congratulations! Your Round 1 solution has been shortlisted."
-			if selFee > 0 {
-				msg += fmt.Sprintf(" Please sign in to your dashboard to pay the remaining fee (INR %d) and unlock Round 2.", selFee)
+	type squadRecipient struct {
+		email string
+		name  string
+	}
+	var recipients []squadRecipient
+	seenEmails := make(map[string]bool)
+	if pRows, pErr := s.pool.Query(ctx, `SELECT email, full_name FROM participants WHERE registration_id = $1 ORDER BY is_team_leader DESC`, sub.RegistrationID); pErr == nil {
+		for pRows.Next() {
+			var em, fn string
+			if pRows.Scan(&em, &fn) == nil {
+				clean := strings.ToLower(strings.TrimSpace(em))
+				if clean != "" && !seenEmails[clean] {
+					seenEmails[clean] = true
+					recipients = append(recipients, squadRecipient{email: clean, name: fn})
+				}
 			}
-			s.notif.SendTemplate(ctx, leaderEmail, teamName, notifications.TplShortlistingAnnouncement, map[string]string{"message": msg})
-		} else if norm == "FINALIST" {
-			s.notif.SendTemplate(ctx, leaderEmail, teamName, notifications.TplFinaleInvitation, map[string]string{
-				"message": "Congratulations! Your team has been selected for the Grand Finale.",
-			})
 		}
+		pRows.Close()
+	}
+	if len(recipients) == 0 && leaderEmail != "" {
+		recipients = append(recipients, squadRecipient{email: leaderEmail, name: teamName})
+	}
+
+	scoreStr := ""
+	if sub.Score != nil {
+		scoreStr = fmt.Sprintf("%d", *sub.Score)
+	}
+	feedbackStr := strings.TrimSpace(sub.ReviewerNotes)
+
+	sendToSquad := func(key notifications.TemplateKey, vars map[string]string) {
+		if s.notif == nil {
+			return
+		}
+		for _, rec := range recipients {
+			_ = s.notif.SendTemplate(ctx, rec.email, rec.name, key, vars)
+		}
+	}
+
+	switch norm {
+	case "SHORTLISTED":
+		msg := "Congratulations! Your Round 1 solution has been shortlisted."
+		if selFee > 0 {
+			msg += fmt.Sprintf(" Please sign in to your dashboard to pay the remaining fee (INR %d) and unlock Round 2.", selFee)
+		}
+		sendToSquad(notifications.TplShortlistingAnnouncement, map[string]string{"message": msg})
+	case "FINALIST":
+		sendToSquad(notifications.TplFinaleInvitation, map[string]string{
+			"message": "Congratulations! Your team has been selected for the Grand Finale (Round 3 Live Demo).",
+		})
+	case "WINNER":
+		sendToSquad(notifications.TplWinnerAnnouncement, map[string]string{
+			"registration_code": regCode,
+			"challenge_title":   challengeTitle,
+			"score":             scoreStr,
+			"feedback":          feedbackStr,
+		})
+	case "WAITLISTED":
+		sendToSquad(notifications.TplRoundResultWaitlisted, map[string]string{
+			"round_number":      fmt.Sprintf("%d", sub.RoundNumber),
+			"registration_code": regCode,
+			"feedback":          feedbackStr,
+		})
+	case "NOT_SELECTED":
+		sendToSquad(notifications.TplRoundResultNotSelected, map[string]string{
+			"round_number":      fmt.Sprintf("%d", sub.RoundNumber),
+			"registration_code": regCode,
+			"title":             sub.Title,
+			"score":             scoreStr,
+			"feedback":          feedbackStr,
+		})
 	}
 
 	if s.audit != nil {

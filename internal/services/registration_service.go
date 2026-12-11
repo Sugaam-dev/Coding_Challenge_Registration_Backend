@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -160,6 +161,53 @@ func (s *RegistrationService) Config() *config.Config {
 	return s.cfg
 }
 
+func runeLen(s string) int {
+	return utf8.RuneCountInString(strings.TrimSpace(s))
+}
+
+func checkRequiredLen(errs map[string]string, key, label, val string, minLen, maxLen int) {
+	n := runeLen(val)
+	if n < minLen {
+		if minLen <= 1 {
+			errs[key] = fmt.Sprintf("%s is required.", label)
+		} else {
+			errs[key] = fmt.Sprintf("%s must be at least %d characters.", label, minLen)
+		}
+		return
+	}
+	if n > maxLen {
+		errs[key] = fmt.Sprintf("%s must be %d characters or fewer.", label, maxLen)
+	}
+}
+
+func checkMaxLen(errs map[string]string, key, label, val string, maxLen int) {
+	if runeLen(val) > maxLen {
+		errs[key] = fmt.Sprintf("%s must be %d characters or fewer.", label, maxLen)
+	}
+}
+
+func validateTagList(errs map[string]string, key, label string, items []string, required bool, maxItems, maxItemLen int) {
+	cleanCount := 0
+	for _, raw := range items {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		cleanCount++
+		if utf8.RuneCountInString(trimmed) > maxItemLen {
+			errs[key] = fmt.Sprintf("Each %s item must be %d characters or fewer.", label, maxItemLen)
+			return
+		}
+	}
+	if required && cleanCount == 0 {
+		errs[key] = fmt.Sprintf("At least one %s is required.", label)
+		return
+	}
+	if cleanCount > maxItems {
+		errs[key] = fmt.Sprintf("Maximum %d %s items allowed.", maxItems, label)
+	}
+}
+
 func expectedTeamSize(regType string) (int, bool) {
 	switch regType {
 	case "solo":
@@ -195,16 +243,25 @@ func (s *RegistrationService) ValidateRegistrationInputWithEvent(in *SubmitRegis
 		errs["challenge_slug"] = "Please select one challenge."
 	}
 
-	if expectedSize > 1 && strings.TrimSpace(in.TeamInfo.TeamName) == "" {
-		errs["team_info.team_name"] = "Team name is required for team registrations."
-	} else if len(strings.TrimSpace(in.TeamInfo.TeamName)) > 150 {
-		errs["team_info.team_name"] = "Team name must be 150 characters or fewer."
+	if expectedSize > 1 {
+		checkRequiredLen(errs, "team_info.team_name", "Team name", in.TeamInfo.TeamName, 2, 150)
+	} else {
+		checkMaxLen(errs, "team_info.team_name", "Team name", in.TeamInfo.TeamName, 150)
 	}
+	validateTagList(errs, "team_info.primary_languages", "primary programming language", in.TeamInfo.PrimaryLanguages, true, 30, 60)
+	validateTagList(errs, "team_info.technical_skills", "technical skill", in.TeamInfo.TechnicalSkills, true, 30, 60)
+	validateTagList(errs, "team_info.tech_stack", "technology stack", in.TeamInfo.TechStack, false, 30, 60)
 	if !IsValidHTTPURL(in.TeamInfo.GitHubURL) {
 		errs["team_info.github_url"] = "Team GitHub URL must be a valid http(s) URL."
 	}
 	if !IsValidHTTPURL(in.TeamInfo.LinkedInURL) {
 		errs["team_info.linkedin_url"] = "Team LinkedIn URL must be a valid http(s) URL."
+	}
+	techApproachLen := runeLen(in.TeamInfo.TechnicalInterests)
+	if techApproachLen < 40 {
+		errs["team_info.technical_interests"] = "Initial Solution Approach / Technical Interests must be at least 40 characters."
+	} else if techApproachLen > 2000 {
+		errs["team_info.technical_interests"] = "Initial Solution Approach / Technical Interests must be 2,000 characters or fewer."
 	}
 
 	if len(in.Participants) != expectedSize {
@@ -218,14 +275,10 @@ func (s *RegistrationService) ValidateRegistrationInputWithEvent(in *SubmitRegis
 
 	for i, p := range in.Participants {
 		prefix := fmt.Sprintf("participants[%d]", i)
-		if strings.TrimSpace(p.FullName) == "" {
-			errs[prefix+".full_name"] = "Full name is required."
-		} else if len(strings.TrimSpace(p.FullName)) > 150 {
-			errs[prefix+".full_name"] = "Full name must be 150 characters or fewer."
-		}
+		checkRequiredLen(errs, prefix+".full_name", "Full name", p.FullName, 2, 150)
 		normEmail, err := NormalizeEmail(p.Email)
-		if err != nil {
-			errs[prefix+".email"] = "Valid email address is required."
+		if err != nil || len(normEmail) > 255 {
+			errs[prefix+".email"] = "Valid email address (255 chars or fewer) is required."
 		} else {
 			if _, dup := seenEmails[normEmail]; dup {
 				errs[prefix+".email"] = "Duplicate email addresses are not allowed within a team."
@@ -242,12 +295,8 @@ func (s *RegistrationService) ValidateRegistrationInputWithEvent(in *SubmitRegis
 		if !isValidPhone(p.Phone) {
 			errs[prefix+".phone"] = "Valid mobile number with 8–15 digits is required."
 		}
-		if strings.TrimSpace(p.City) == "" || len(strings.TrimSpace(p.City)) > 100 {
-			errs[prefix+".city"] = "Valid city (1–100 chars) is required."
-		}
-		if strings.TrimSpace(p.State) == "" || len(strings.TrimSpace(p.State)) > 100 {
-			errs[prefix+".state"] = "Valid state (1–100 chars) is required."
-		}
+		checkRequiredLen(errs, prefix+".city", "City", p.City, 1, 100)
+		checkRequiredLen(errs, prefix+".state", "State", p.State, 1, 100)
 		if !IsValidHTTPURL(p.PortfolioURL) {
 			errs[prefix+".portfolio_url"] = "Portfolio URL must be a valid http(s) URL."
 		}
@@ -259,74 +308,42 @@ func (s *RegistrationService) ValidateRegistrationInputWithEvent(in *SubmitRegis
 		}
 		if strings.TrimSpace(p.Country) == "" {
 			in.Participants[i].Country = "India"
+		} else {
+			checkMaxLen(errs, prefix+".country", "Country", p.Country, 100)
 		}
 
 		switch p.ParticipantCategory {
 		case "college_student":
-			if strings.TrimSpace(p.CollegeName) == "" {
-				errs[prefix+".college_name"] = "College/University name is required."
-			}
-			if strings.TrimSpace(p.Degree) == "" {
-				errs[prefix+".degree"] = "Degree/Course is required."
-			}
-			if strings.TrimSpace(p.Branch) == "" {
-				errs[prefix+".branch"] = "Branch/Department is required."
-			}
-			if strings.TrimSpace(p.CurrentYearOfStudy) == "" {
-				errs[prefix+".current_year_of_study"] = "Current year of study is required."
-			}
+			checkRequiredLen(errs, prefix+".college_name", "College/University name", p.CollegeName, 1, 200)
+			checkRequiredLen(errs, prefix+".degree", "Degree/Course", p.Degree, 1, 120)
+			checkRequiredLen(errs, prefix+".branch", "Branch/Department", p.Branch, 1, 120)
+			checkRequiredLen(errs, prefix+".current_year_of_study", "Current year of study", p.CurrentYearOfStudy, 1, 40)
 			if p.GraduationYear == nil || *p.GraduationYear < 2020 || *p.GraduationYear > 2035 {
 				errs[prefix+".graduation_year"] = "Valid expected graduation year is required."
 			}
-			if strings.TrimSpace(p.CollegeCity) == "" {
-				errs[prefix+".college_city"] = "College city is required."
-			}
-			if strings.TrimSpace(p.CollegeState) == "" {
-				errs[prefix+".college_state"] = "College state is required."
-			}
+			checkRequiredLen(errs, prefix+".college_city", "College city", p.CollegeCity, 1, 100)
+			checkRequiredLen(errs, prefix+".college_state", "College state", p.CollegeState, 1, 100)
 		case "recent_graduate":
-			if strings.TrimSpace(p.CollegeName) == "" {
-				errs[prefix+".college_name"] = "College/University is required."
-			}
-			if strings.TrimSpace(p.Degree) == "" {
-				errs[prefix+".degree"] = "Degree is required."
-			}
-			if strings.TrimSpace(p.Branch) == "" {
-				errs[prefix+".branch"] = "Branch is required."
-			}
+			checkRequiredLen(errs, prefix+".college_name", "College/University", p.CollegeName, 1, 200)
+			checkRequiredLen(errs, prefix+".degree", "Degree", p.Degree, 1, 120)
+			checkRequiredLen(errs, prefix+".branch", "Branch", p.Branch, 1, 120)
 			if p.GraduationYear == nil || *p.GraduationYear < 2015 || *p.GraduationYear > 2030 {
 				errs[prefix+".graduation_year"] = "Valid graduation year is required."
 			}
-			if strings.TrimSpace(p.CurrentOccupation) == "" {
-				errs[prefix+".current_occupation"] = "Current occupation is required."
-			}
+			checkRequiredLen(errs, prefix+".current_occupation", "Current occupation", p.CurrentOccupation, 1, 150)
 		case "working_professional":
-			if strings.TrimSpace(p.Organisation) == "" {
-				errs[prefix+".organisation"] = "Current organisation is required."
-			}
-			if strings.TrimSpace(p.Designation) == "" {
-				errs[prefix+".designation"] = "Job designation is required."
-			}
+			checkRequiredLen(errs, prefix+".organisation", "Current organisation", p.Organisation, 1, 200)
+			checkRequiredLen(errs, prefix+".designation", "Job designation", p.Designation, 1, 120)
 			if p.ExperienceYears == nil || *p.ExperienceYears < 0 || *p.ExperienceYears > 60 {
 				errs[prefix+".experience_years"] = "Years of experience must be between 0 and 60."
 			}
-			if strings.TrimSpace(p.IndustryDomain) == "" {
-				errs[prefix+".industry_domain"] = "Industry/Domain is required."
-			}
+			checkRequiredLen(errs, prefix+".industry_domain", "Industry/Domain", p.IndustryDomain, 1, 120)
 		case "freelancer":
-			if strings.TrimSpace(p.CurrentOccupation) == "" {
-				errs[prefix+".current_occupation"] = "Current occupation is required."
-			}
-			if len(p.PrimarySkills) == 0 {
-				errs[prefix+".primary_skills"] = "At least one primary technical skill is required."
-			}
+			checkRequiredLen(errs, prefix+".current_occupation", "Current occupation", p.CurrentOccupation, 1, 150)
+			validateTagList(errs, prefix+".primary_skills", "primary technical skill", p.PrimarySkills, true, 30, 60)
 		case "other":
-			if strings.TrimSpace(p.CurrentOccupation) == "" {
-				errs[prefix+".current_occupation"] = "Current occupation is required."
-			}
-			if strings.TrimSpace(p.TechnicalBackground) == "" {
-				errs[prefix+".technical_background"] = "Technical background is required."
-			}
+			checkRequiredLen(errs, prefix+".current_occupation", "Current occupation", p.CurrentOccupation, 1, 150)
+			checkRequiredLen(errs, prefix+".technical_background", "Technical background", p.TechnicalBackground, 1, 2000)
 		default:
 			errs[prefix+".participant_category"] = "Invalid participant category."
 		}
@@ -556,7 +573,7 @@ func (s *RegistrationService) CreateOrUpdatePendingRegistration(ctx context.Cont
 				name = $2, primary_languages = $3, technical_skills = $4, tech_stack = $5,
 				github_url = $6, linkedin_url = $7, technical_interests = $8, updated_at = NOW()
 			WHERE id = $1
-		`, teamID, teamName, langsJSON, skillsJSON, stackJSON,
+		`, teamID, teamName, string(langsJSON), string(skillsJSON), string(stackJSON),
 			strings.TrimSpace(in.TeamInfo.GitHubURL), strings.TrimSpace(in.TeamInfo.LinkedInURL), strings.TrimSpace(in.TeamInfo.TechnicalInterests))
 		if err != nil {
 			return nil, err
@@ -566,7 +583,7 @@ func (s *RegistrationService) CreateOrUpdatePendingRegistration(ctx context.Cont
 			INSERT INTO teams (event_id, name, primary_languages, technical_skills, tech_stack, github_url, linkedin_url, technical_interests)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 			RETURNING id
-		`, ev.ID, teamName, langsJSON, skillsJSON, stackJSON,
+		`, ev.ID, teamName, string(langsJSON), string(skillsJSON), string(stackJSON),
 			strings.TrimSpace(in.TeamInfo.GitHubURL), strings.TrimSpace(in.TeamInfo.LinkedInURL), strings.TrimSpace(in.TeamInfo.TechnicalInterests)).Scan(&teamID)
 		if err != nil {
 			return nil, err
@@ -689,7 +706,7 @@ func (s *RegistrationService) CreateOrUpdatePendingRegistration(ctx context.Cont
 			strings.TrimSpace(p.CurrentYearOfStudy), p.GraduationYear, strings.TrimSpace(p.CollegeCity), strings.TrimSpace(p.CollegeState),
 			strings.TrimSpace(p.Organisation), strings.TrimSpace(p.Designation), p.ExperienceYears,
 			strings.TrimSpace(p.IndustryDomain), strings.TrimSpace(p.CurrentOccupation),
-			skills, strings.TrimSpace(p.TechnicalBackground),
+			string(skills), strings.TrimSpace(p.TechnicalBackground),
 			strings.TrimSpace(p.PortfolioURL), strings.TrimSpace(p.GitHubURL), strings.TrimSpace(p.LinkedInURL),
 			strings.TrimSpace(p.City), strings.TrimSpace(p.State), strings.TrimSpace(p.Country), p.IsTeamLeader)
 		if err != nil {

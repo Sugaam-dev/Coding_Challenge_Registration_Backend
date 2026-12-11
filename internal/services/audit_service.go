@@ -28,7 +28,7 @@ func (s *AuditService) Log(ctx context.Context, actorType string, actorID *uuid.
 			actor_type, actor_id, actor_email, action, resource_type, resource_id,
 			details, ip_address, user_agent
 		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-	`, actorType, actorID, actorEmail, action, resourceType, resourceID, detJSON, ip, ua)
+	`, actorType, actorID, actorEmail, action, resourceType, resourceID, string(detJSON), ip, ua)
 	if err != nil {
 		s.logger.Error("failed to persist audit log", "action", action, "error", err)
 	}

@@ -40,6 +40,13 @@ func loadDotEnv(path string) {
 }
 
 // Config holds all backend runtime configuration loaded from environment variables.
+type BootstrapAdminEntry struct {
+	Email    string
+	Password string
+	Name     string
+	Role     string
+}
+
 type Config struct {
 	AppEnv   string
 	Port     string
@@ -84,6 +91,7 @@ type Config struct {
 	BootstrapAdminEmail    string
 	BootstrapAdminPassword string
 	BootstrapAdminName     string
+	BootstrapAdmins        []BootstrapAdminEntry
 
 	DraftExpiryHours       int
 	OTPTTLMinutes          int
@@ -173,6 +181,7 @@ func Load() (*Config, error) {
 		BootstrapAdminEmail:    strings.TrimSpace(os.Getenv("BOOTSTRAP_ADMIN_EMAIL")),
 		BootstrapAdminPassword: strings.TrimSpace(os.Getenv("BOOTSTRAP_ADMIN_PASSWORD")),
 		BootstrapAdminName:     strings.TrimSpace(os.Getenv("BOOTSTRAP_ADMIN_NAME")),
+		BootstrapAdmins:        parseBootstrapAdmins(os.Getenv("BOOTSTRAP_ADMIN_EMAIL"), os.Getenv("BOOTSTRAP_ADMIN_PASSWORD"), os.Getenv("BOOTSTRAP_ADMIN_NAME"), os.Getenv("BOOTSTRAP_ADMINS")),
 		DraftExpiryHours:       reqInt("DRAFT_EXPIRY_HOURS"),
 		OTPTTLMinutes:          reqInt("OTP_TTL_MINUTES"),
 		OTPMaxAttempts:         reqInt("OTP_MAX_ATTEMPTS"),
@@ -194,6 +203,16 @@ func Load() (*Config, error) {
 		}
 	}
 
+	if cfg.BootstrapAdminEmail != "" && strings.Contains(cfg.BootstrapAdminEmail, ",") {
+		parts := splitCSV(cfg.BootstrapAdminEmail)
+		if len(parts) > 0 {
+			cfg.BootstrapAdminEmail = parts[0]
+		}
+	}
+	if cfg.BootstrapAdminEmail == "" && len(cfg.BootstrapAdmins) > 0 {
+		cfg.BootstrapAdminEmail = cfg.BootstrapAdmins[0].Email
+	}
+
 	if isProd {
 		if cfg.EnableDummyPaymentSim {
 			return nil, fmt.Errorf("security violation: dummy payment simulation cannot be enabled in production")
@@ -212,6 +231,11 @@ func Load() (*Config, error) {
 		}
 		if cfg.BootstrapAdminPassword != "" && (len(cfg.BootstrapAdminPassword) < 12 || cfg.BootstrapAdminPassword == "PMrg@1234") {
 			return nil, fmt.Errorf("security violation: weak BOOTSTRAP_ADMIN_PASSWORD cannot be used in production")
+		}
+		for _, ba := range cfg.BootstrapAdmins {
+			if len(ba.Password) < 12 || ba.Password == "PMrg@1234" {
+				return nil, fmt.Errorf("security violation: weak bootstrap admin password for %s cannot be used in production", ba.Email)
+			}
 		}
 		for _, orig := range cfg.AllowedOrigins {
 			low := strings.ToLower(orig)
@@ -264,6 +288,69 @@ func splitCSV(v string) []string {
 			out = append(out, trimmed)
 		}
 	}
+	return out
+}
+
+func parseBootstrapAdmins(singleEmails, singlePassword, singleNames, multiRaw string) []BootstrapAdminEntry {
+	seen := make(map[string]bool)
+	var out []BootstrapAdminEntry
+
+	add := func(email, password, name, role string) {
+		em := strings.ToLower(strings.TrimSpace(email))
+		pw := strings.TrimSpace(password)
+		if em == "" || pw == "" || seen[em] {
+			return
+		}
+		nm := strings.TrimSpace(name)
+		if nm == "" {
+			nm = "Super Admin"
+		}
+		rl := strings.ToLower(strings.TrimSpace(role))
+		switch rl {
+		case "super_admin", "event_manager", "finance_manager", "read_only_analyst":
+		default:
+			rl = "super_admin"
+		}
+		seen[em] = true
+		out = append(out, BootstrapAdminEntry{
+			Email:    em,
+			Password: pw,
+			Name:     nm,
+			Role:     rl,
+		})
+	}
+
+	// 1. Structured multi-admin list: email|password|name|role,email2|password2|name2|role2
+	for _, entry := range splitCSV(multiRaw) {
+		parts := strings.Split(entry, "|")
+		if len(parts) < 2 {
+			continue
+		}
+		var name, role string
+		if len(parts) >= 3 {
+			name = parts[2]
+		}
+		if len(parts) >= 4 {
+			role = parts[3]
+		}
+		add(parts[0], parts[1], name, role)
+	}
+
+	// 2. Single or comma-separated BOOTSTRAP_ADMIN_EMAIL sharing BOOTSTRAP_ADMIN_PASSWORD
+	names := splitCSV(singleNames)
+	pw := strings.TrimSpace(singlePassword)
+	if pw != "" {
+		for idx, em := range splitCSV(singleEmails) {
+			nm := ""
+			if idx < len(names) {
+				nm = names[idx]
+			} else if len(names) == 1 {
+				nm = names[0]
+			}
+			add(em, pw, nm, "super_admin")
+		}
+	}
+
 	return out
 }
 

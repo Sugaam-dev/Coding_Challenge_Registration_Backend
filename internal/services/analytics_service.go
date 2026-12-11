@@ -44,7 +44,7 @@ func (s *AnalyticsService) TrackEvent(ctx context.Context, eventName, fingerprin
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO analytics_events (event_name, session_fingerprint, page_path, challenge_slug, registration_type, metadata)
 		VALUES ($1, $2, $3, $4, $5, $6)
-	`, eventName, fingerprint, pagePath, challengeSlug, regType, metaBytes)
+	`, eventName, fingerprint, pagePath, challengeSlug, regType, string(metaBytes))
 	return err
 }
 

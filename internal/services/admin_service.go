@@ -589,10 +589,20 @@ func (s *AdminService) AdminUpdatePaymentAccess(ctx context.Context, regID uuid.
 		if displayTeam == "" {
 			displayTeam = regCode
 		}
+		sendToSquad := func(key notifications.TemplateKey, payload map[string]string) {
+			if len(reg.Participants) > 0 {
+				for _, m := range reg.Participants {
+					s.notif.SendTemplate(ctx, m.Email, m.FullName, key, payload)
+				}
+			} else {
+				s.notif.SendTemplate(ctx, leaderEmail, displayTeam, key, payload)
+			}
+		}
+
 		switch action {
 		case "enable_payment", "extend_deadline":
 			ist := dueAt.In(time.FixedZone("IST", 5*3600+30*60)).Format("02 Jan 2006, 03:04 PM IST")
-			payload := map[string]string{
+			sendToSquad(notifications.TplPaymentUnlocked, map[string]string{
 				"registration_code": regCode,
 				"team_name":         displayTeam,
 				"initial_fee":       fmt.Sprintf("%d", feeAmount),
@@ -602,14 +612,19 @@ func (s *AdminService) AdminUpdatePaymentAccess(ctx context.Context, regID uuid.
 				"due_at":            ist,
 				"note":              note,
 				"dashboard_url":     dashURL,
-			}
-			if len(reg.Participants) > 0 {
-				for _, m := range reg.Participants {
-					s.notif.SendTemplate(ctx, m.Email, m.FullName, notifications.TplPaymentUnlocked, payload)
-				}
-			} else {
-				s.notif.SendTemplate(ctx, leaderEmail, displayTeam, notifications.TplPaymentUnlocked, payload)
-			}
+			})
+		case "waitlist":
+			sendToSquad(notifications.TplApplicationWaitlisted, map[string]string{
+				"registration_code": regCode,
+				"team_name":         displayTeam,
+				"note":              note,
+			})
+		case "reject":
+			sendToSquad(notifications.TplApplicationRejected, map[string]string{
+				"registration_code": regCode,
+				"team_name":         displayTeam,
+				"note":              note,
+			})
 		case "request_willingness":
 			s.notif.SendTemplate(ctx, leaderEmail, displayTeam, notifications.TplPaymentWillingnessCheck, map[string]string{
 				"registration_code": regCode,
@@ -680,7 +695,7 @@ func (s *AdminService) AdminBulkUpdatePaymentAccess(ctx context.Context, in Bulk
 		res.Succeeded = append(res.Succeeded, id)
 		if shouldEmail && reg != nil {
 			switch action {
-			case "enable_payment", "extend_deadline":
+			case "enable_payment", "extend_deadline", "waitlist", "reject":
 				cnt := len(reg.Participants)
 				if cnt == 0 {
 					cnt = 1

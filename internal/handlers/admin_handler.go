@@ -678,6 +678,24 @@ func (h *AdminHandler) ListUsers(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (h *AdminHandler) GetUserDetail(w http.ResponseWriter, r *http.Request) {
+	userID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_ID", "Invalid user ID.")
+		return
+	}
+	detail, err := h.adminSvc.GetUserFullDetail(r.Context(), userID)
+	if err != nil {
+		if errors.Is(err, services.ErrUserNotFound) {
+			httputil.Error(w, http.StatusNotFound, "NOT_FOUND", err.Error())
+			return
+		}
+		httputil.Error(w, http.StatusInternalServerError, "USER_DETAIL_ERROR", "Failed to load user details.")
+		return
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"detail": detail})
+}
+
 func (h *AdminHandler) GetUserDeletePreview(w http.ResponseWriter, r *http.Request) {
 	userID, err := uuid.Parse(chi.URLParam(r, "id"))
 	if err != nil {

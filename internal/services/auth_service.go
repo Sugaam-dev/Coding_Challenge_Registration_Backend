@@ -83,32 +83,59 @@ func NormalizeEmail(raw string) (string, error) {
 
 // BootstrapAdmin creates an initial super_admin if admin_users is empty and env vars are provided.
 func (s *AuthService) BootstrapAdmin(ctx context.Context) error {
-	if s.cfg.BootstrapAdminEmail == "" || s.cfg.BootstrapAdminPassword == "" {
+	entries := s.cfg.BootstrapAdmins
+	if len(entries) == 0 && s.cfg.BootstrapAdminEmail != "" && s.cfg.BootstrapAdminPassword != "" {
+		entries = []config.BootstrapAdminEntry{{
+			Email:    s.cfg.BootstrapAdminEmail,
+			Password: s.cfg.BootstrapAdminPassword,
+			Name:     s.cfg.BootstrapAdminName,
+			Role:     string(models.RoleSuperAdmin),
+		}}
+	}
+	if len(entries) == 0 {
 		return nil
 	}
-	var count int
-	if err := s.pool.QueryRow(ctx, "SELECT COUNT(*) FROM admin_users").Scan(&count); err != nil {
-		return err
+
+	for _, entry := range entries {
+		email, err := NormalizeEmail(entry.Email)
+		if err != nil {
+			s.logger.Warn("skipping invalid bootstrap admin email", "email", entry.Email, "error", err)
+			continue
+		}
+
+		var exists bool
+		if err := s.pool.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM admin_users WHERE LOWER(email) = LOWER($1))", email).Scan(&exists); err != nil {
+			return err
+		}
+		if exists {
+			continue
+		}
+
+		hash, err := auth.HashPassword(entry.Password)
+		if err != nil {
+			return err
+		}
+		name := strings.TrimSpace(entry.Name)
+		if name == "" {
+			name = "Super Admin"
+		}
+		role := strings.ToLower(strings.TrimSpace(entry.Role))
+		switch models.AdminRole(role) {
+		case models.RoleSuperAdmin, models.RoleEventManager, models.RoleFinanceManager, models.RoleReadOnlyAnalyst:
+		default:
+			role = string(models.RoleSuperAdmin)
+		}
+
+		_, err = s.pool.Exec(ctx, `
+			INSERT INTO admin_users (email, full_name, password_hash, role, is_active)
+			VALUES ($1, $2, $3, $4, TRUE)
+			ON CONFLICT (email) DO NOTHING
+		`, email, name, hash, role)
+		if err != nil {
+			return err
+		}
+		s.logger.Info("bootstrapped admin account from env", "email", email, "role", role)
 	}
-	if count > 0 {
-		return nil
-	}
-	email, err := NormalizeEmail(s.cfg.BootstrapAdminEmail)
-	if err != nil {
-		return err
-	}
-	hash, err := auth.HashPassword(s.cfg.BootstrapAdminPassword)
-	if err != nil {
-		return err
-	}
-	_, err = s.pool.Exec(ctx, `
-		INSERT INTO admin_users (email, full_name, password_hash, role, is_active)
-		VALUES ($1, $2, $3, 'super_admin', TRUE)
-	`, email, s.cfg.BootstrapAdminName, hash)
-	if err != nil {
-		return err
-	}
-	s.logger.Info("bootstrapped initial super_admin account", "email", email)
 	return nil
 }
 

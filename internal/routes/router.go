@@ -227,6 +227,7 @@ func NewRouter(d Dependencies) http.Handler {
 					models.RoleSuperAdmin,
 				)).Group(func(super chi.Router) {
 					super.Get("/users", d.Admin.ListUsers)
+					super.Get("/users/{id}", d.Admin.GetUserDetail)
 					super.Get("/users/{id}/delete-preview", d.Admin.GetUserDeletePreview)
 					super.With(middleware.RateLimit(d.Cache, "admin_delete", 20, 5*time.Minute, d.Config)).Delete("/users/{id}", d.Admin.DeleteUser)
 					super.Get("/admins", d.Admin.ListAdmins)

@@ -9,9 +9,9 @@ Authoritative Go REST API backend for the **All-India Innovation Code Challenge*
 ## Core Architecture & Features
 
 - **Dual Authentication & Session Security**
-  - Participant onboarding via single-use Email OTP + Password auth (`HttpOnly` JWT access/refresh cookies with token rotation & reuse detection + double-submit `X-CSRF-Token`).
-  - Isolated Admin authentication & RBAC (`super_admin`, `event_manager`, `finance_manager`, `read_only_analyst`).
-  - Rate limiting per IP & email (backed by Redis in production; in-memory fallback in local dev).
+  - Participant onboarding via Email OTP + Password auth (`HttpOnly` JWT access/refresh cookies with token rotation & reuse detection + double-submit `X-CSRF-Token`), mandatory mobile number on account creation/profile updates, and brute-force account lockouts (`failed_login_attempts`, `locked_until`).
+  - Isolated Admin authentication & RBAC (`super_admin`, `event_manager`, `finance_manager`, `read_only_analyst`), plus Super Admin user/admin management (`admin_accounts_service.go`) with deletion impact previews (`delete-preview`) and force-delete.
+  - JSON panic recovery (`RecoverJSON`), standardized `404`/`405`/validation errors, and sliding-window rate limiting per IP & email (backed by Redis via Docker in both local dev and production, with automatic in-memory fallback if Redis is unreachable).
 - **Admin-Controlled Registration Payment Gate & Seat Priority**
   - Configurable `payment_approval_required` flag per event (defaults to `TRUE`).
   - Registrations save as `UNDER_REVIEW` (`payment_unlocked = FALSE`) with `payment_readiness`, `fee_commitment_accepted`, and server-computed `intent_score` (`0–100`).
@@ -37,8 +37,7 @@ Authoritative Go REST API backend for the **All-India Innovation Code Challenge*
 
 ```text
 .
-├── cmd/server/main.go             # Server entrypoint, DI wiring, background expiry ticker, graceful shutdown
-├── internal/
+├── internal/                      # Private application packages
 │   ├── auth/                      # JWT signing/verification, password hashing, CSRF & cookie helpers
 │   ├── config/                    # Strict env configuration loader & production safety guards
 │   ├── database/                  # PostgreSQL pool, embedded migration runner, Redis / Memory CacheStore
@@ -49,12 +48,15 @@ Authoritative Go REST API backend for the **All-India Innovation Code Challenge*
 │   ├── notifications/             # 3-tier SMTP worker pool & HTML/plain-text transactional templates
 │   ├── payments/                  # Provider interface (Dummy & Cashfree)
 │   ├── routes/                    # Chi router & RBAC route groups (/api/v1)
-│   └── services/                  # Business logic, GST calculator, PDF Tax Invoice generator (+ assets/)
-├── migrations/                    # Embedded PostgreSQL SQL migrations (001 through 010)
+│   └── services/                  # Business logic, account management, GST calculator, PDF Tax Invoice generator (+ assets/)
+├── migrations/                    # Embedded PostgreSQL SQL migrations (001 through 012)
 ├── tests/                         # Unit tests, k6 load script, and API integration test suite
+├── .dockerignore                  # Excludes secrets, git metadata, and local binaries from Docker context
 ├── .env.example                   # Complete environment variable template
+├── docker-compose.yml             # Docker Compose setup (Redis for local dev; Backend + Redis for production)
 ├── Dockerfile                     # Multi-stage Alpine production image
-└── go.mod / go.sum
+├── go.mod / go.sum
+└── main.go                        # Server entrypoint, DI wiring, background expiry ticker, graceful shutdown
 ```
 
 ---
@@ -63,30 +65,36 @@ Authoritative Go REST API backend for the **All-India Innovation Code Challenge*
 
 ### Prerequisites
 - **Go 1.24+**
-- **PostgreSQL 16+**
-- **Redis 7+** (optional in `APP_ENV=development`; **required** in `APP_ENV=production`)
+- **PostgreSQL 16+** (managed/Supabase or local PostgreSQL)
+- **Docker Desktop / Docker Compose** (runs **Redis 7+** locally on `127.0.0.1:6379` and packages `backend` + `redis` for production)
 
-### 1. Configure Environment Variables
+### 1. Start Redis with Docker (Local Dev)
+```powershell
+docker compose up -d redis
+```
+This exposes Redis on `127.0.0.1:6379`, matching `REDIS_URL=redis://localhost:6379/0` in `.env`.
+
+### 2. Configure Environment Variables
 ```powershell
 Copy-Item .env.example .env
 ```
 Key variables in `.env`:
-- **Database & Cache:** `DATABASE_URL`, `REDIS_URL` (leave `REDIS_URL` empty in dev for in-memory store)
+- **Database & Cache:** `DATABASE_URL`, `REDIS_URL=redis://localhost:6379/0` (backed by the Docker `redis` service above)
 - **CORS & Cookies:** `FRONTEND_URL=http://localhost:3000`, `ALLOWED_ORIGINS=http://localhost:3000`, `COOKIE_SECURE=false`, `COOKIE_SAMESITE=lax`
 - **Payments:** `PAYMENT_PROVIDER=dummy`, `ENABLE_DUMMY_PAYMENT_SIMULATION=true` (or `cashfree` credentials)
-- **Email:** `EMAIL_PROVIDER=console` in local dev, or `EMAIL_PROVIDER=smtp` with Port `587` (`STARTTLS`) credentials (`SMTP_HOST`, `SMTP_PORT=587`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM_EMAIL`, `SMTP_FROM_NAME`)
+- **Email:** `EMAIL_PROVIDER=console` in local dev, `EMAIL_PROVIDER=azure` (Microsoft Graph), or `EMAIL_PROVIDER=smtp` with Port `587` (`STARTTLS`) credentials (`SMTP_HOST`, `SMTP_PORT=587`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM_EMAIL`, `SMTP_FROM_NAME`)
 - **Tax Invoice Metadata (Optional):** `INVOICE_COMPANY_NAME`, `INVOICE_COMPANY_ADDRESS`, `INVOICE_SUPPLIER_STATE`, `INVOICE_GSTIN`, `INVOICE_SAC_CODE=998596`
-- **Admin Bootstrap:** `BOOTSTRAP_ADMIN_EMAIL`, `BOOTSTRAP_ADMIN_PASSWORD`, `BOOTSTRAP_ADMIN_NAME` (seeds initial Super Admin on first boot if `admin_users` is empty)
+- **Admin Bootstrap:** `BOOTSTRAP_ADMIN_EMAIL` (single or comma-separated), `BOOTSTRAP_ADMIN_PASSWORD`, `BOOTSTRAP_ADMIN_NAME`, or `BOOTSTRAP_ADMINS` (`email|password|name|role` comma-separated) — idempotently creates any missing `.env` admins on startup, and all active admins receive role-targeted alert emails (`super_admin`, `event_manager`, `finance_manager`).
 
-### 2. Run Migrations & Server
-PostgreSQL migrations (`migrations/001..010`) run **automatically on server startup**:
+### 3. Run Migrations & Server
+PostgreSQL migrations (`migrations/001..012`) run **automatically on server startup**:
 ```powershell
 go mod tidy
-go run ./cmd/server
+go run .
 ```
 Health check: `GET http://localhost:8080/api/v1/health`
 
-### 3. Build & Run Tests
+### 4. Build & Run Tests
 ```powershell
 # Compile all packages
 go build ./...
@@ -97,11 +105,14 @@ go test -count=1 ./...
 
 ---
 
-## Production / VPS Deployment Checklist
+## Production / VPS Deployment (Docker Compose)
 
-1. Set `APP_ENV=production`, `ENABLE_DUMMY_PAYMENT_SIMULATION=false`, and strong 32+ character `JWT_ACCESS_SECRET` & `CSRF_SECRET`.
-2. Provide a live `REDIS_URL` and managed `DATABASE_URL` (`sslmode=require`).
+1. Set `APP_ENV=production`, `ENABLE_DUMMY_PAYMENT_SIMULATION=false`, and strong 32+ character `JWT_ACCESS_SECRET` & `CSRF_SECRET` in `.env`.
+2. Provide your managed PostgreSQL `DATABASE_URL` (`sslmode=require`) in `.env` (`REDIS_URL` is automatically wired to `redis://redis:6379/0` inside `docker-compose.yml`).
 3. Set `FRONTEND_URL=https://challenge.yourdomain.com`, `ALLOWED_ORIGINS=https://challenge.yourdomain.com`, `COOKIE_DOMAIN=.yourdomain.com`, `COOKIE_SECURE=true`, `COOKIE_SAMESITE=lax`.
-4. Configure `EMAIL_PROVIDER=smtp` using a transactional SMTP relay (e.g., Brevo, Amazon SES, Resend, or Mailjet on port `587`) with verified domain **SPF/DKIM/DMARC** DNS records.
+4. Configure `EMAIL_PROVIDER=azure` or `EMAIL_PROVIDER=smtp` using a transactional relay with verified domain **SPF/DKIM/DMARC** DNS records.
 5. Configure your real company `INVOICE_GSTIN`, `INVOICE_COMPANY_ADDRESS`, `INVOICE_SUPPLIER_STATE`, and `INVOICE_SAC_CODE` for compliant GST Tax Invoices.
-6. Build binary (`go build -ldflags="-s -w" -o server ./cmd/server`) or container (`docker build -t pmrg-challenge-backend .`) behind Nginx TLS termination.
+6. Launch both `redis` and `backend` in Docker behind Nginx TLS termination:
+```bash
+docker compose up -d --build
+```
