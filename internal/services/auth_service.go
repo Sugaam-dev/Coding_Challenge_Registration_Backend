@@ -27,13 +27,14 @@ var (
 	ErrOTPMaxAttempts     = errors.New("maximum verification attempts exceeded; please request a new code")
 	ErrInvalidCredentials     = errors.New("invalid email or password")
 	ErrWeakPassword           = errors.New("password must be between 8 and 128 characters")
-	ErrInvalidPhone           = errors.New("phone number must contain 8 to 15 digits")
+	ErrInvalidPhone           = errors.New("mobile number is required and must contain 8 to 15 digits")
 	ErrInvalidFullName        = errors.New("full name must be between 2 and 150 characters")
 	ErrEmailAlreadyRegistered = errors.New("an account with this email already exists; please sign in")
 	ErrRefreshReuse           = errors.New("refresh token reuse detected; session family revoked")
 	ErrRefreshInvalid     = errors.New("invalid or expired refresh token")
 	ErrSessionNotFound    = errors.New("session not found")
 	ErrAdminDisabled      = errors.New("admin account is disabled")
+	ErrAccountLocked      = errors.New("too many failed login attempts; account is temporarily locked for 15 minutes")
 )
 
 type AuthTokens struct {
@@ -332,6 +333,12 @@ func (s *AuthService) VerifyParticipantOTP(ctx context.Context, rawEmail, otpCod
 		return nil, nil, err
 	}
 
+	// Link any team participant records with this verified email to the user account FK.
+	_, _ = tx.Exec(ctx, `
+		UPDATE participants SET user_id = $1, updated_at = NOW()
+		WHERE user_id IS NULL AND LOWER(email) = LOWER($2)
+	`, user.ID, email)
+
 	if err := tx.Commit(ctx); err != nil {
 		return nil, nil, err
 	}
@@ -361,7 +368,7 @@ func (s *AuthService) RegisterParticipantWithPassword(ctx context.Context, rawEm
 		return nil, ErrInvalidFullName
 	}
 	trimmedPhone := strings.TrimSpace(phone)
-	if trimmedPhone != "" && !isValidPhone(trimmedPhone) {
+	if trimmedPhone == "" || !isValidPhone(trimmedPhone) {
 		return nil, ErrInvalidPhone
 	}
 	if len(password) < 8 || len(password) > 128 {
@@ -544,12 +551,14 @@ func (s *AuthService) LoginParticipantWithPassword(ctx context.Context, rawEmail
 
 	var user models.User
 	var dbName, dbPhone, pwHash *string
+	var failedAttempts int
+	var lockedUntil *time.Time
 	err = s.pool.QueryRow(ctx, `
-		SELECT id, email, full_name, phone, email_verified, password_hash, created_at, updated_at
+		SELECT id, email, full_name, phone, email_verified, password_hash, failed_login_attempts, locked_until, created_at, updated_at
 		FROM users
 		WHERE LOWER(email) = $1
 	`, email).Scan(
-		&user.ID, &user.Email, &dbName, &dbPhone, &user.EmailVerified, &pwHash, &user.CreatedAt, &user.UpdatedAt,
+		&user.ID, &user.Email, &dbName, &dbPhone, &user.EmailVerified, &pwHash, &failedAttempts, &lockedUntil, &user.CreatedAt, &user.UpdatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -557,13 +566,29 @@ func (s *AuthService) LoginParticipantWithPassword(ctx context.Context, rawEmail
 		}
 		return nil, nil, err
 	}
+	if lockedUntil != nil && time.Now().UTC().Before(*lockedUntil) {
+		return nil, nil, ErrAccountLocked
+	}
 	if pwHash == nil || *pwHash == "" {
 		return nil, nil, ErrInvalidCredentials
 	}
 	ok, err := auth.VerifyPassword(password, *pwHash)
 	if err != nil || !ok {
+		_, _ = s.pool.Exec(ctx, `
+			UPDATE users
+			SET failed_login_attempts = CASE WHEN locked_until IS NOT NULL AND locked_until < NOW() THEN 1 ELSE failed_login_attempts + 1 END,
+			    locked_until = CASE WHEN (CASE WHEN locked_until IS NOT NULL AND locked_until < NOW() THEN 1 ELSE failed_login_attempts + 1 END) >= 5 THEN NOW() + INTERVAL '15 minutes' ELSE NULL END,
+			    updated_at = NOW()
+			WHERE id = $1
+		`, user.ID)
 		s.audit.Log(ctx, "user", &user.ID, user.Email, "participant_login_failed", "user", user.ID.String(), map[string]string{"reason": "bad_password"}, ip, ua)
+		if failedAttempts+1 >= 5 {
+			return nil, nil, ErrAccountLocked
+		}
 		return nil, nil, ErrInvalidCredentials
+	}
+	if failedAttempts > 0 || lockedUntil != nil {
+		_, _ = s.pool.Exec(ctx, `UPDATE users SET failed_login_attempts = 0, locked_until = NULL, updated_at = NOW() WHERE id = $1`, user.ID)
 	}
 	if dbName != nil {
 		user.FullName = *dbName
@@ -748,6 +773,34 @@ func (s *AuthService) GetParticipantByID(ctx context.Context, userID uuid.UUID) 
 	return &u, nil
 }
 
+func (s *AuthService) UpdateParticipantProfile(ctx context.Context, userID uuid.UUID, fullName, phone string) (*models.User, error) {
+	name := strings.TrimSpace(fullName)
+	if len(name) < 2 || len(name) > 150 {
+		return nil, ErrInvalidFullName
+	}
+	ph := strings.TrimSpace(phone)
+	if ph == "" || !isValidPhone(ph) {
+		return nil, ErrInvalidPhone
+	}
+	var u models.User
+	var fnOut, phOut *string
+	err := s.pool.QueryRow(ctx, `
+		UPDATE users SET full_name = $2, phone = $3, updated_at = NOW()
+		WHERE id = $1
+		RETURNING id, email, full_name, phone, email_verified, created_at, updated_at
+	`, userID, name, ph).Scan(&u.ID, &u.Email, &fnOut, &phOut, &u.EmailVerified, &u.CreatedAt, &u.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	if fnOut != nil {
+		u.FullName = *fnOut
+	}
+	if phOut != nil {
+		u.Phone = *phOut
+	}
+	return &u, nil
+}
+
 func (s *AuthService) ListParticipantSessions(ctx context.Context, userID uuid.UUID, currentSessionID uuid.UUID) ([]models.SessionInfo, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, COALESCE(user_agent, ''), COALESCE(ip_address, ''), created_at, last_activity, expires_at, revoked_at
@@ -817,13 +870,15 @@ func (s *AuthService) AdminLogin(ctx context.Context, rawEmail, password, ip, ua
 	}
 
 	var admin models.AdminUser
+	var failedAttempts int
+	var lockedUntil *time.Time
 	err = s.pool.QueryRow(ctx, `
-		SELECT id, email, full_name, password_hash, role, is_active, mfa_enabled, last_login_at, created_at, updated_at
+		SELECT id, email, full_name, password_hash, role, is_active, mfa_enabled, failed_login_attempts, locked_until, last_login_at, created_at, updated_at
 		FROM admin_users
 		WHERE LOWER(email) = $1
 	`, email).Scan(
 		&admin.ID, &admin.Email, &admin.FullName, &admin.PasswordHash,
-		&admin.Role, &admin.IsActive, &admin.MFAEnabled, &admin.LastLoginAt, &admin.CreatedAt, &admin.UpdatedAt,
+		&admin.Role, &admin.IsActive, &admin.MFAEnabled, &failedAttempts, &lockedUntil, &admin.LastLoginAt, &admin.CreatedAt, &admin.UpdatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -834,10 +889,23 @@ func (s *AuthService) AdminLogin(ctx context.Context, rawEmail, password, ip, ua
 	if !admin.IsActive {
 		return nil, nil, ErrAdminDisabled
 	}
+	if lockedUntil != nil && time.Now().UTC().Before(*lockedUntil) {
+		return nil, nil, ErrAccountLocked
+	}
 
 	ok, err := auth.VerifyPassword(password, admin.PasswordHash)
 	if err != nil || !ok {
+		_, _ = s.pool.Exec(ctx, `
+			UPDATE admin_users
+			SET failed_login_attempts = CASE WHEN locked_until IS NOT NULL AND locked_until < NOW() THEN 1 ELSE failed_login_attempts + 1 END,
+			    locked_until = CASE WHEN (CASE WHEN locked_until IS NOT NULL AND locked_until < NOW() THEN 1 ELSE failed_login_attempts + 1 END) >= 5 THEN NOW() + INTERVAL '15 minutes' ELSE NULL END,
+			    updated_at = NOW()
+			WHERE id = $1
+		`, admin.ID)
 		s.audit.Log(ctx, "admin", &admin.ID, admin.Email, "admin_login_failed", "admin_user", admin.ID.String(), map[string]string{"reason": "bad_password"}, ip, ua)
+		if failedAttempts+1 >= 5 {
+			return nil, nil, ErrAccountLocked
+		}
 		return nil, nil, ErrInvalidCredentials
 	}
 
@@ -847,7 +915,7 @@ func (s *AuthService) AdminLogin(ctx context.Context, rawEmail, password, ip, ua
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	_, err = tx.Exec(ctx, "UPDATE admin_users SET last_login_at = NOW(), updated_at = NOW() WHERE id = $1", admin.ID)
+	_, err = tx.Exec(ctx, "UPDATE admin_users SET failed_login_attempts = 0, locked_until = NULL, last_login_at = NOW(), updated_at = NOW() WHERE id = $1", admin.ID)
 	if err != nil {
 		return nil, nil, err
 	}

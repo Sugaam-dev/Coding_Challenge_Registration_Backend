@@ -118,7 +118,7 @@ func (h *PaymentHandler) VerifyPayment(w http.ResponseWriter, r *http.Request) {
 func (h *PaymentHandler) Webhook(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
-		httputil.Error(w, http.StatusBadRequest, "READ_ERROR", "Unable to read webhook payload.")
+		httputil.WriteDecodeError(w, err, "Unable to read webhook payload.")
 		return
 	}
 	headers := make(map[string]string)
@@ -138,7 +138,7 @@ func (h *PaymentHandler) Webhook(w http.ResponseWriter, r *http.Request) {
 			httputil.Error(w, http.StatusNotFound, "ORDER_NOT_FOUND", err.Error())
 			return
 		}
-		httputil.Error(w, http.StatusBadRequest, "WEBHOOK_ERROR", err.Error())
+		httputil.Error(w, http.StatusBadRequest, "WEBHOOK_ERROR", httputil.SafePublicError(err, "Unable to process payment webhook."))
 		return
 	}
 	httputil.JSON(w, http.StatusOK, map[string]interface{}{

@@ -147,6 +147,11 @@ func (s *Service) Close() {
 
 func (s *Service) runWorker(ch <-chan emailJob, tier int, pacing time.Duration) {
 	defer s.wg.Done()
+	defer func() {
+		if r := recover(); r != nil && s.logger != nil {
+			s.logger.Error("notification worker panicked", "tier", tier, "panic", fmt.Sprintf("%v", r))
+		}
+	}()
 	for job := range ch {
 		s.deliverJob(job, tier)
 		if pacing > 0 {
@@ -157,6 +162,11 @@ func (s *Service) runWorker(ch <-chan emailJob, tier int, pacing time.Duration) 
 
 func (s *Service) runOutboxSweeper() {
 	defer s.wg.Done()
+	defer func() {
+		if r := recover(); r != nil && s.logger != nil {
+			s.logger.Error("notification outbox sweeper panicked", "panic", fmt.Sprintf("%v", r))
+		}
+	}()
 	select {
 	case <-s.stopCh:
 		return
@@ -247,6 +257,11 @@ func (s *Service) enqueueJob(job emailJob) {
 }
 
 func (s *Service) deliverJob(job emailJob, tier int) {
+	defer func() {
+		if r := recover(); r != nil && s.logger != nil {
+			s.logger.Error("notification delivery panicked", "tier", tier, "notification_id", job.notificationID.String(), "panic", fmt.Sprintf("%v", r))
+		}
+	}()
 	maxQuickAttempts := 1
 	switch tier {
 	case 1:

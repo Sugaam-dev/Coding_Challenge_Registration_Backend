@@ -114,6 +114,7 @@ type TimelineStage struct {
 	Title       string `json:"title"`
 	Window      string `json:"window"`
 	Description string `json:"description"`
+	DeadlineAt  string `json:"deadline_at,omitempty"`
 }
 
 type ChallengeCategory struct {

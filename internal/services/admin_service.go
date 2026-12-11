@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pmrg/code-for-society/backend/internal/config"
+	"github.com/pmrg/code-for-society/backend/internal/database"
 	"github.com/pmrg/code-for-society/backend/internal/models"
 	"github.com/pmrg/code-for-society/backend/internal/notifications"
 )
@@ -23,6 +24,7 @@ type AdminService struct {
 	cfg    *config.Config
 	notif  *notifications.Service
 	audit  *AuditService
+	cache  database.CacheStore
 }
 
 func NewAdminService(pool *pgxpool.Pool, regSvc *RegistrationService, deps ...interface{}) *AdminService {
@@ -35,6 +37,8 @@ func NewAdminService(pool *pgxpool.Pool, regSvc *RegistrationService, deps ...in
 			s.notif = v
 		case *AuditService:
 			s.audit = v
+		case database.CacheStore:
+			s.cache = v
 		}
 	}
 	return s
@@ -87,7 +91,7 @@ type RegistrationSummary struct {
 
 func (s *AdminService) ListRegistrations(ctx context.Context, f RegistrationFilter) ([]RegistrationSummary, int, error) {
 	if s.regSvc != nil {
-		_, _ = s.regSvc.ExpireOverduePaymentWindows(ctx)
+		_, _ = s.regSvc.ExpireOverduePaymentWindowsThrottled(ctx)
 	}
 	if f.Page < 1 {
 		f.Page = 1
@@ -212,7 +216,7 @@ func (s *AdminService) ListRegistrations(ctx context.Context, f RegistrationFilt
 		}
 		list = append(list, item)
 	}
-	return list, total, nil
+	return list, total, rows.Err()
 }
 
 // sanitizeCSVCell neutralizes spreadsheet formula injection (=, +, -, @, tab, CR).
@@ -227,13 +231,14 @@ func sanitizeCSVCell(v string) string {
 	return v
 }
 
-func (s *AdminService) ExportRegistrationsCSV(ctx context.Context, f RegistrationFilter) ([]byte, error) {
+func (s *AdminService) ExportRegistrationsCSV(ctx context.Context, f RegistrationFilter) ([]byte, bool, error) {
 	f.Page = 1
 	f.Limit = 5000
-	items, _, err := s.ListRegistrations(ctx, f)
+	items, total, err := s.ListRegistrations(ctx, f)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
+	truncated := total > len(items)
 
 	var buf bytes.Buffer
 	w := csv.NewWriter(&buf)
@@ -271,7 +276,7 @@ func (s *AdminService) ExportRegistrationsCSV(ctx context.Context, f Registratio
 		})
 	}
 	w.Flush()
-	return buf.Bytes(), w.Error()
+	return buf.Bytes(), truncated, w.Error()
 }
 
 type PaymentRecordView struct {
@@ -308,7 +313,7 @@ func (s *AdminService) ListPayments(ctx context.Context, status string, page, li
 
 	query := fmt.Sprintf(`
 		SELECT p.id, p.registration_id, p.order_id, COALESCE(p.transaction_id, ''), p.amount, p.currency,
-		       p.provider, p.payment_status, COALESCE(p.provider_reference, ''), COALESCE(p.provider_session_id, ''),
+		       p.provider, COALESCE(p.payment_stage, 'INITIAL'), p.payment_status, COALESCE(p.provider_reference, ''), COALESCE(p.provider_session_id, ''),
 		       COALESCE(p.failure_reason, ''), p.verified_at, p.created_at, p.updated_at,
 		       r.registration_code, r.team_leader_email, COALESCE(r.team_name, '')
 		FROM payments p
@@ -329,7 +334,7 @@ func (s *AdminService) ListPayments(ctx context.Context, status string, page, li
 		var pr PaymentRecordView
 		if err := rows.Scan(
 			&pr.ID, &pr.RegistrationID, &pr.OrderID, &pr.TransactionID, &pr.Amount, &pr.Currency,
-			&pr.Provider, &pr.PaymentStatus, &pr.ProviderReference, &pr.ProviderSessionID,
+			&pr.Provider, &pr.PaymentStage, &pr.PaymentStatus, &pr.ProviderReference, &pr.ProviderSessionID,
 			&pr.FailureReason, &pr.VerifiedAt, &pr.CreatedAt, &pr.UpdatedAt,
 			&pr.RegistrationCode, &pr.TeamLeaderEmail, &pr.TeamName,
 		); err != nil {
@@ -337,7 +342,7 @@ func (s *AdminService) ListPayments(ctx context.Context, status string, page, li
 		}
 		out = append(out, pr)
 	}
-	return out, total, nil
+	return out, total, rows.Err()
 }
 
 func (s *AdminService) ListAuditLogs(ctx context.Context, limit int) ([]models.AuditLog, error) {

@@ -21,6 +21,7 @@ var (
 	ErrChallengeNotFound = errors.New("challenge not found")
 	ErrCategoryNotFound  = errors.New("category not found")
 	ErrInquiryNotFound   = errors.New("contact inquiry not found")
+	ErrEventValidation   = errors.New("event configuration validation failed")
 	slugCleanRe          = regexp.MustCompile(`[^a-z0-9-]+`)
 )
 
@@ -297,7 +298,67 @@ type UpdateEventConfigInput struct {
 	PrivacyVersion       *string          `json:"privacy_version"`
 }
 
+func validateOptionalISO8601(field string, val *string) error {
+	if val == nil {
+		return nil
+	}
+	trimmed := strings.TrimSpace(*val)
+	if trimmed == "" {
+		return nil
+	}
+	if _, err := time.Parse(time.RFC3339, trimmed); err == nil {
+		return nil
+	}
+	if _, err := time.Parse("2006-01-02T15:04", trimmed); err == nil {
+		return nil
+	}
+	return errors.New(ErrEventValidation.Error() + ": " + field + " must be a valid ISO-8601 date/time (e.g. 2026-12-15T10:00:00Z)")
+}
+
 func (s *EventService) UpdateEventConfig(ctx context.Context, eventID uuid.UUID, in UpdateEventConfigInput) (*models.Event, error) {
+	if in.Name != nil {
+		n := strings.TrimSpace(*in.Name)
+		if len(n) < 3 || len(n) > 150 {
+			return nil, errors.New(ErrEventValidation.Error() + ": event name must be 3 to 150 characters")
+		}
+		in.Name = &n
+	}
+	if in.Tagline != nil {
+		t := strings.TrimSpace(*in.Tagline)
+		if len(t) < 3 || len(t) > 200 {
+			return nil, errors.New(ErrEventValidation.Error() + ": tagline must be 3 to 200 characters")
+		}
+		in.Tagline = &t
+	}
+	if in.AnnouncementBanner != nil && len(strings.TrimSpace(*in.AnnouncementBanner)) > 500 {
+		return nil, errors.New(ErrEventValidation.Error() + ": announcement_banner cannot exceed 500 characters")
+	}
+	if in.FinaleVenue != nil && len(strings.TrimSpace(*in.FinaleVenue)) > 200 {
+		return nil, errors.New(ErrEventValidation.Error() + ": finale_venue cannot exceed 200 characters")
+	}
+	if in.ContactEmail != nil && strings.TrimSpace(*in.ContactEmail) != "" {
+		em, err := NormalizeEmail(*in.ContactEmail)
+		if err != nil {
+			return nil, errors.New(ErrEventValidation.Error() + ": contact_email must be a valid email address")
+		}
+		in.ContactEmail = &em
+	}
+	if in.ContactPhone != nil && strings.TrimSpace(*in.ContactPhone) != "" {
+		ph := strings.TrimSpace(*in.ContactPhone)
+		if len(ph) < 7 || len(ph) > 30 {
+			return nil, errors.New(ErrEventValidation.Error() + ": contact_phone must be 7 to 30 characters")
+		}
+		in.ContactPhone = &ph
+	}
+	if err := validateOptionalISO8601("event_start_date", in.EventStartDate); err != nil {
+		return nil, err
+	}
+	if err := validateOptionalISO8601("registration_deadline", in.RegistrationDeadline); err != nil {
+		return nil, err
+	}
+	if err := validateOptionalISO8601("finale_date", in.FinaleDate); err != nil {
+		return nil, err
+	}
 	if in.SoloFeeINR != nil && *in.SoloFeeINR < 0 {
 		return nil, errors.New("solo_fee_inr cannot be negative")
 	}

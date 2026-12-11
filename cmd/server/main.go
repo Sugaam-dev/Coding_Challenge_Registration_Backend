@@ -66,7 +66,7 @@ func main() {
 	regSvc := services.NewRegistrationService(pool, cfg, eventSvc, notifSvc, auditSvc, logger)
 	paySvc := services.NewPaymentService(pool, cfg, payProvider, regSvc, notifSvc, auditSvc, logger)
 	analyticsSvc := services.NewAnalyticsService(pool, cache)
-	adminSvc := services.NewAdminService(pool, regSvc, cfg, notifSvc, auditSvc)
+	adminSvc := services.NewAdminService(pool, regSvc, cfg, notifSvc, auditSvc, cache)
 	subSvc := services.NewSubmissionService(pool, regSvc, notifSvc, auditSvc)
 
 	if err := authSvc.BootstrapAdmin(ctx); err != nil {
@@ -110,6 +110,11 @@ func main() {
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	defer bgCancel()
 	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				logger.Error("payment window expiry sweep panicked", "panic", r)
+			}
+		}()
 		ticker := time.NewTicker(15 * time.Minute)
 		defer ticker.Stop()
 		for {

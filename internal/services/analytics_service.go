@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"encoding/json"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -12,8 +13,9 @@ import (
 const cacheKeyAnalyticsOverview = "cache:analytics:overview"
 
 type AnalyticsService struct {
-	pool  *pgxpool.Pool
-	cache database.CacheStore
+	pool       *pgxpool.Pool
+	cache      database.CacheStore
+	overviewMu sync.Mutex
 }
 
 func NewAnalyticsService(pool *pgxpool.Pool, cache ...database.CacheStore) *AnalyticsService {
@@ -106,6 +108,16 @@ func (s *AnalyticsService) InvalidateOverviewCache(ctx context.Context) {
 }
 
 func (s *AnalyticsService) GetOverview(ctx context.Context) (*OverviewStats, error) {
+	if s.cache != nil {
+		if raw, hit, err := s.cache.Get(ctx, cacheKeyAnalyticsOverview); err == nil && hit {
+			var cached OverviewStats
+			if json.Unmarshal([]byte(raw), &cached) == nil {
+				return &cached, nil
+			}
+		}
+	}
+	s.overviewMu.Lock()
+	defer s.overviewMu.Unlock()
 	if s.cache != nil {
 		if raw, hit, err := s.cache.Get(ctx, cacheKeyAnalyticsOverview); err == nil && hit {
 			var cached OverviewStats

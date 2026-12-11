@@ -553,13 +553,13 @@ func (s *PaymentService) GetPaymentByOrderID(ctx context.Context, orderID string
 	var pay models.Payment
 	err := s.pool.QueryRow(ctx, `
 		SELECT id, registration_id, order_id, COALESCE(transaction_id, ''), amount, currency,
-		       provider, payment_status, COALESCE(provider_reference, ''), COALESCE(provider_session_id, ''),
+		       provider, COALESCE(payment_stage, 'INITIAL'), payment_status, COALESCE(provider_reference, ''), COALESCE(provider_session_id, ''),
 		       COALESCE(failure_reason, ''), verified_at, created_at, updated_at
 		FROM payments
 		WHERE order_id = $1
 	`, orderID).Scan(
 		&pay.ID, &pay.RegistrationID, &pay.OrderID, &pay.TransactionID, &pay.Amount, &pay.Currency,
-		&pay.Provider, &pay.PaymentStatus, &pay.ProviderReference, &pay.ProviderSessionID,
+		&pay.Provider, &pay.PaymentStage, &pay.PaymentStatus, &pay.ProviderReference, &pay.ProviderSessionID,
 		&pay.FailureReason, &pay.VerifiedAt, &pay.CreatedAt, &pay.UpdatedAt,
 	)
 	if err != nil {

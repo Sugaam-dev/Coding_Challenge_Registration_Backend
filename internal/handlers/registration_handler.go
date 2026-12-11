@@ -42,7 +42,7 @@ func (h *RegistrationHandler) SaveDraft(w http.ResponseWriter, r *http.Request) 
 
 	var req services.SaveDraftInput
 	if err := httputil.DecodeJSON(r, &req); err != nil {
-		httputil.Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid draft payload.")
+		httputil.WriteDecodeError(w, err, "Invalid draft payload.")
 		return
 	}
 	draft, err := h.regSvc.SaveDraft(r.Context(), uid, claims.Email, req)
@@ -81,7 +81,7 @@ func (h *RegistrationHandler) SubmitRegistration(w http.ResponseWriter, r *http.
 
 	var req services.SubmitRegistrationInput
 	if err := httputil.DecodeJSON(r, &req); err != nil {
-		httputil.Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid registration payload.")
+		httputil.WriteDecodeError(w, err, "Invalid registration payload.")
 		return
 	}
 

@@ -34,12 +34,19 @@ func NewRouter(d Dependencies) http.Handler {
 	r := chi.NewRouter()
 
 	r.Use(chimw.RequestID)
-	r.Use(chimw.Recoverer)
+	r.Use(middleware.RecoverJSON())
 	if d.Metrics != nil {
 		r.Use(d.Metrics.Middleware)
 	}
 	r.Use(middleware.SecurityHeaders)
 	r.Use(middleware.MaxBodySize(1 << 20)) // 1 MiB limit
+
+	r.NotFound(func(w http.ResponseWriter, r *http.Request) {
+		httputil.Error(w, http.StatusNotFound, "ROUTE_NOT_FOUND", "The requested API endpoint does not exist.")
+	})
+	r.MethodNotAllowed(func(w http.ResponseWriter, r *http.Request) {
+		httputil.Error(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "HTTP method is not allowed for this endpoint.")
+	})
 
 	r.Use(cors.Handler(cors.Options{
 		AllowedOrigins:   d.Config.AllowedOrigins,
@@ -82,9 +89,9 @@ func NewRouter(d Dependencies) http.Handler {
 
 		// Authentication endpoints (Participant & Session management)
 		api.Route("/auth", func(ar chi.Router) {
-			ar.Get("/csrf", d.AuthHandler.GetCSRF)
-			ar.Get("/otp-status", d.AuthHandler.GetOTPStatus)
-			ar.Post("/cancel-otp", d.AuthHandler.CancelOTP)
+			ar.With(middleware.RateLimit(d.Cache, "csrf", 60, time.Minute, d.Config)).Get("/csrf", d.AuthHandler.GetCSRF)
+			ar.With(middleware.RateLimit(d.Cache, "otp_status", 60, time.Minute, d.Config)).Get("/otp-status", d.AuthHandler.GetOTPStatus)
+			ar.With(middleware.RateLimit(d.Cache, "otp_cancel", 20, 5*time.Minute, d.Config)).Post("/cancel-otp", d.AuthHandler.CancelOTP)
 			ar.With(
 				middleware.RateLimit(d.Cache, "otp_send", 10, 5*time.Minute, d.Config),
 				middleware.RateLimitEmail(d.Cache, "otp_send", 5, 5*time.Minute),
@@ -114,8 +121,10 @@ func NewRouter(d Dependencies) http.Handler {
 
 			ar.Group(func(pr chi.Router) {
 				pr.Use(middleware.RequireParticipant(d.Config, d.AuthService.IsParticipantSessionActive))
+				pr.Use(middleware.RateLimit(d.Cache, "auth_session", 60, time.Minute, d.Config))
 				pr.Post("/logout-all", d.AuthHandler.LogoutAll)
 				pr.Get("/me", d.AuthHandler.Me)
+				pr.Patch("/me", d.AuthHandler.UpdateMe)
 				pr.Get("/sessions", d.AuthHandler.ListSessions)
 				pr.Delete("/sessions/{session_id}", d.AuthHandler.DeleteSession)
 			})
@@ -124,25 +133,26 @@ func NewRouter(d Dependencies) http.Handler {
 		// Protected Participant Registration & Draft routes
 		api.Route("/registrations", func(rr chi.Router) {
 			rr.Use(middleware.RequireParticipant(d.Config, d.AuthService.IsParticipantSessionActive))
+			rr.Use(middleware.RateLimit(d.Cache, "reg_read", 120, time.Minute, d.Config))
 			rr.Get("/draft", d.Registration.GetDraft)
-			rr.Put("/draft", d.Registration.SaveDraft)
-			rr.Post("/", d.Registration.SubmitRegistration)
+			rr.With(middleware.RateLimit(d.Cache, "reg_draft", 60, time.Minute, d.Config)).Put("/draft", d.Registration.SaveDraft)
+			rr.With(middleware.RateLimit(d.Cache, "reg_submit", 10, 5*time.Minute, d.Config)).Post("/", d.Registration.SubmitRegistration)
 			rr.Get("/me", d.Registration.GetMyRegistrations)
 			rr.Get("/{id}", d.Registration.GetRegistration)
-			rr.Post("/{id}/willingness", d.Registration.RespondWillingness)
-			rr.Get("/{id}/pdf", d.Registration.DownloadConfirmationPDF)
+			rr.With(middleware.RateLimit(d.Cache, "reg_willing", 15, 5*time.Minute, d.Config)).Post("/{id}/willingness", d.Registration.RespondWillingness)
+			rr.With(middleware.RateLimit(d.Cache, "reg_pdf", 15, time.Minute, d.Config)).Get("/{id}/pdf", d.Registration.DownloadConfirmationPDF)
 			rr.Get("/{id}/submissions", d.Registration.ListSubmissions)
-			rr.Put("/{id}/submissions", d.Registration.UpsertSubmission)
+			rr.With(middleware.RateLimit(d.Cache, "reg_sub", 20, 5*time.Minute, d.Config)).Put("/{id}/submissions", d.Registration.UpsertSubmission)
 		})
 
 		// Payment routes
 		api.Route("/payments", func(pr chi.Router) {
-			pr.Post("/webhook", d.Payment.Webhook)
+			pr.With(middleware.RateLimit(d.Cache, "pay_webhook", 120, time.Minute, d.Config)).Post("/webhook", d.Payment.Webhook)
 			pr.Group(func(authPay chi.Router) {
 				authPay.Use(middleware.RequireParticipant(d.Config, d.AuthService.IsParticipantSessionActive))
-				authPay.Post("/create-order", d.Payment.CreateOrder)
-				authPay.Post("/verify", d.Payment.VerifyPayment)
-				authPay.Get("/status/{order_id}", d.Payment.GetStatus)
+				authPay.With(middleware.RateLimit(d.Cache, "pay_create", 10, 5*time.Minute, d.Config)).Post("/create-order", d.Payment.CreateOrder)
+				authPay.With(middleware.RateLimit(d.Cache, "pay_verify", 20, 5*time.Minute, d.Config)).Post("/verify", d.Payment.VerifyPayment)
+				authPay.With(middleware.RateLimit(d.Cache, "pay_status", 60, time.Minute, d.Config)).Get("/status/{order_id}", d.Payment.GetStatus)
 			})
 		})
 
@@ -152,11 +162,12 @@ func NewRouter(d Dependencies) http.Handler {
 				middleware.RateLimit(d.Cache, "admin_login", 10, 5*time.Minute, d.Config),
 				middleware.RateLimitEmail(d.Cache, "admin_login", 6, 5*time.Minute),
 			).Post("/auth/login", d.AuthHandler.AdminLogin)
-			adm.Post("/auth/refresh", d.AuthHandler.AdminRefresh)
+			adm.With(middleware.RateLimit(d.Cache, "admin_refresh", 30, time.Minute, d.Config)).Post("/auth/refresh", d.AuthHandler.AdminRefresh)
 			adm.Post("/auth/logout", d.AuthHandler.AdminLogout)
 
 			adm.Group(func(prot chi.Router) {
 				prot.Use(middleware.RequireAdmin(d.Config, d.AuthService.IsAdminSessionActive))
+				prot.Use(middleware.RateLimit(d.Cache, "admin_api", 180, time.Minute, d.Config))
 
 				prot.Get("/auth/me", d.AuthHandler.AdminMe)
 
@@ -166,7 +177,7 @@ func NewRouter(d Dependencies) http.Handler {
 				)).Group(func(readers chi.Router) {
 					readers.Get("/overview", d.Admin.GetOverview)
 					readers.Get("/registrations", d.Admin.ListRegistrations)
-					readers.Get("/registrations/export", d.Admin.ExportRegistrationsCSV)
+					readers.With(middleware.RateLimit(d.Cache, "admin_export", 10, 5*time.Minute, d.Config)).Get("/registrations/export", d.Admin.ExportRegistrationsCSV)
 					readers.Get("/registrations/{id}", d.Admin.GetRegistrationDetail)
 					readers.Get("/audit-logs", d.Admin.ListAuditLogs)
 					readers.Get("/inquiries", d.Admin.ListInquiries)
@@ -208,7 +219,21 @@ func NewRouter(d Dependencies) http.Handler {
 					evt.Delete("/challenges/{slug}", d.Admin.DeleteChallenge)
 					evt.Patch("/submissions/{id}/review", d.Admin.ReviewSubmission)
 					evt.Patch("/inquiries/{id}", d.Admin.UpdateInquiry)
-					evt.Post("/notifications/send", d.Admin.SendNotification)
+					evt.With(middleware.RateLimit(d.Cache, "admin_notif", 20, 5*time.Minute, d.Config)).Post("/notifications/send", d.Admin.SendNotification)
+				})
+
+				// Super Admin only: User & Admin account management & force-deletion
+				prot.With(middleware.RequireAdminRole(
+					models.RoleSuperAdmin,
+				)).Group(func(super chi.Router) {
+					super.Get("/users", d.Admin.ListUsers)
+					super.Get("/users/{id}/delete-preview", d.Admin.GetUserDeletePreview)
+					super.With(middleware.RateLimit(d.Cache, "admin_delete", 20, 5*time.Minute, d.Config)).Delete("/users/{id}", d.Admin.DeleteUser)
+					super.Get("/admins", d.Admin.ListAdmins)
+					super.Post("/admins", d.Admin.CreateAdmin)
+					super.Patch("/admins/{id}", d.Admin.UpdateAdmin)
+					super.Get("/admins/{id}/delete-preview", d.Admin.GetAdminDeletePreview)
+					super.With(middleware.RateLimit(d.Cache, "admin_delete", 20, 5*time.Minute, d.Config)).Delete("/admins/{id}", d.Admin.DeleteAdmin)
 				})
 			})
 		})

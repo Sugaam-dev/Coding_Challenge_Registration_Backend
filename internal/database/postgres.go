@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pmrg/code-for-society/backend/internal/config"
 	"github.com/pmrg/code-for-society/backend/migrations"
@@ -25,6 +26,10 @@ func NewPostgresPool(ctx context.Context, cfg *config.Config) (*pgxpool.Pool, er
 	poolCfg.MaxConnLifetime = cfg.DBConnMaxLifetime
 	poolCfg.MaxConnIdleTime = 5 * time.Minute
 	poolCfg.HealthCheckPeriod = 30 * time.Second
+	// Disable server-side prepared statement caching when using PgBouncer / Supabase poolers.
+	if strings.Contains(strings.ToLower(cfg.DatabaseURL), "pooler.") || strings.Contains(cfg.DatabaseURL, ":6543") {
+		poolCfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeExec
+	}
 
 	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {

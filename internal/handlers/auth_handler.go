@@ -291,6 +291,10 @@ func (h *AuthHandler) ParticipantLogin(w http.ResponseWriter, r *http.Request) {
 	if req.Password != "" {
 		user, tokens, err := h.authSvc.LoginParticipantWithPassword(r.Context(), req.Email, req.Password, httputil.ClientIP(r), r.UserAgent())
 		if err != nil {
+			if errors.Is(err, services.ErrAccountLocked) {
+				httputil.Error(w, http.StatusTooManyRequests, "ACCOUNT_LOCKED", err.Error())
+				return
+			}
 			httputil.Error(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", err.Error())
 			return
 		}
@@ -405,6 +409,35 @@ func (h *AuthHandler) Me(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+type updateProfileReq struct {
+	FullName string `json:"full_name"`
+	Phone    string `json:"phone"`
+}
+
+func (h *AuthHandler) UpdateMe(w http.ResponseWriter, r *http.Request) {
+	claims, ok := middleware.GetClaims(r.Context())
+	if !ok {
+		httputil.Error(w, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required.")
+		return
+	}
+	uid, err := uuid.Parse(claims.UserID)
+	if err != nil {
+		httputil.Error(w, http.StatusUnauthorized, "INVALID_USER", "Invalid user.")
+		return
+	}
+	var req updateProfileReq
+	if err := httputil.DecodeJSON(r, &req); err != nil {
+		httputil.WriteDecodeError(w, err, "Invalid profile payload.")
+		return
+	}
+	user, err := h.authSvc.UpdateParticipantProfile(r.Context(), uid, req.FullName, req.Phone)
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "PROFILE_UPDATE_ERROR", httputil.SafePublicError(err, "Failed to update profile."))
+		return
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"user": user})
+}
+
 func (h *AuthHandler) ListSessions(w http.ResponseWriter, r *http.Request) {
 	claims, ok := middleware.GetClaims(r.Context())
 	if !ok {
@@ -457,13 +490,17 @@ type adminLoginRequest struct {
 func (h *AuthHandler) AdminLogin(w http.ResponseWriter, r *http.Request) {
 	var req adminLoginRequest
 	if err := httputil.DecodeJSON(r, &req); err != nil {
-		httputil.Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid request body.")
+		httputil.WriteDecodeError(w, err, "Invalid request body.")
 		return
 	}
 	admin, tokens, err := h.authSvc.AdminLogin(r.Context(), req.Email, req.Password, httputil.ClientIP(r), r.UserAgent())
 	if err != nil {
 		if errors.Is(err, services.ErrAdminDisabled) {
 			httputil.Error(w, http.StatusForbidden, "ADMIN_DISABLED", "Admin account is disabled.")
+			return
+		}
+		if errors.Is(err, services.ErrAccountLocked) {
+			httputil.Error(w, http.StatusTooManyRequests, "ACCOUNT_LOCKED", err.Error())
 			return
 		}
 		httputil.Error(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "Invalid admin credentials.")

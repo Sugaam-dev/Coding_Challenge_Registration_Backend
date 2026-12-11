@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -135,12 +136,13 @@ func (v *ValidationError) Error() string {
 }
 
 type RegistrationService struct {
-	pool     *pgxpool.Pool
-	cfg      *config.Config
-	eventSvc *EventService
-	notif    *notifications.Service
-	audit    *AuditService
-	logger   *slog.Logger
+	pool            *pgxpool.Pool
+	cfg             *config.Config
+	eventSvc        *EventService
+	notif           *notifications.Service
+	audit           *AuditService
+	logger          *slog.Logger
+	lastExpirySweep atomic.Int64
 }
 
 func NewRegistrationService(pool *pgxpool.Pool, cfg *config.Config, eventSvc *EventService, notif *notifications.Service, audit *AuditService, logger *slog.Logger) *RegistrationService {
@@ -863,7 +865,7 @@ func (s *RegistrationService) GetRegistrationByID(ctx context.Context, regID uui
 	// Load Payments
 	pRows, err := s.pool.Query(ctx, `
 		SELECT id, registration_id, order_id, COALESCE(transaction_id, ''), amount, currency,
-		       provider, payment_status, COALESCE(provider_reference, ''), COALESCE(provider_session_id, ''),
+		       provider, COALESCE(payment_stage, 'INITIAL'), payment_status, COALESCE(provider_reference, ''), COALESCE(provider_session_id, ''),
 		       COALESCE(failure_reason, ''), verified_at, created_at, updated_at
 		FROM payments
 		WHERE registration_id = $1
@@ -875,7 +877,7 @@ func (s *RegistrationService) GetRegistrationByID(ctx context.Context, regID uui
 			var pay models.Payment
 			if err := pRows.Scan(
 				&pay.ID, &pay.RegistrationID, &pay.OrderID, &pay.TransactionID, &pay.Amount, &pay.Currency,
-				&pay.Provider, &pay.PaymentStatus, &pay.ProviderReference, &pay.ProviderSessionID,
+				&pay.Provider, &pay.PaymentStage, &pay.PaymentStatus, &pay.ProviderReference, &pay.ProviderSessionID,
 				&pay.FailureReason, &pay.VerifiedAt, &pay.CreatedAt, &pay.UpdatedAt,
 			); err == nil {
 				r.Payments = append(r.Payments, pay)
@@ -889,7 +891,7 @@ func (s *RegistrationService) GetRegistrationByID(ctx context.Context, regID uui
 // GetParticipantRegistrations returns all registrations where the authenticated email is the leader or a team member,
 // batch-loading teams, participants, and payments in O(1) queries to prevent N+1 round-trips.
 func (s *RegistrationService) GetParticipantRegistrations(ctx context.Context, email string) ([]models.Registration, error) {
-	_, _ = s.ExpireOverduePaymentWindows(ctx)
+	_, _ = s.ExpireOverduePaymentWindowsThrottled(ctx)
 	rows, err := s.pool.Query(ctx, `
 		SELECT r.id, r.registration_code, r.event_id, r.challenge_id,
 		       c.slug, c.title, c.sector,
@@ -950,6 +952,9 @@ func (s *RegistrationService) GetParticipantRegistrations(ctx context.Context, e
 			}
 			teamToRegIdx[*r.TeamID] = append(teamToRegIdx[*r.TeamID], idx)
 		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	if len(regs) == 0 {
 		return regs, nil
@@ -1012,7 +1017,7 @@ func (s *RegistrationService) GetParticipantRegistrations(ctx context.Context, e
 
 	payRows, err := s.pool.Query(ctx, `
 		SELECT id, registration_id, order_id, COALESCE(transaction_id, ''), amount, currency,
-		       provider, payment_status, COALESCE(provider_reference, ''), COALESCE(provider_session_id, ''),
+		       provider, COALESCE(payment_stage, 'INITIAL'), payment_status, COALESCE(provider_reference, ''), COALESCE(provider_session_id, ''),
 		       COALESCE(failure_reason, ''), verified_at, created_at, updated_at
 		FROM payments
 		WHERE registration_id = ANY($1::uuid[])
@@ -1024,7 +1029,7 @@ func (s *RegistrationService) GetParticipantRegistrations(ctx context.Context, e
 			var pay models.Payment
 			if err := payRows.Scan(
 				&pay.ID, &pay.RegistrationID, &pay.OrderID, &pay.TransactionID, &pay.Amount, &pay.Currency,
-				&pay.Provider, &pay.PaymentStatus, &pay.ProviderReference, &pay.ProviderSessionID,
+				&pay.Provider, &pay.PaymentStage, &pay.PaymentStatus, &pay.ProviderReference, &pay.ProviderSessionID,
 				&pay.FailureReason, &pay.VerifiedAt, &pay.CreatedAt, &pay.UpdatedAt,
 			); err == nil {
 				if idx, ok := regIndex[pay.RegistrationID]; ok {
@@ -1092,6 +1097,19 @@ func (s *RegistrationService) RespondWillingness(ctx context.Context, regID uuid
 		"note":           trimmedNote,
 	}, ip, ua)
 	return s.GetRegistrationByID(ctx, regID)
+}
+
+// ExpireOverduePaymentWindowsThrottled avoids running a write sweep on every 15s-30s dashboard poll.
+func (s *RegistrationService) ExpireOverduePaymentWindowsThrottled(ctx context.Context) (int, error) {
+	now := time.Now().Unix()
+	prev := s.lastExpirySweep.Load()
+	if now-prev < 60 {
+		return 0, nil
+	}
+	if !s.lastExpirySweep.CompareAndSwap(prev, now) {
+		return 0, nil
+	}
+	return s.ExpireOverduePaymentWindows(ctx)
 }
 
 // ExpireOverduePaymentWindows transitions overdue PAYMENT_ELIGIBLE registrations to PAYMENT_EXPIRED.

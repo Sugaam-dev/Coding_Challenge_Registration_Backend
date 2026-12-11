@@ -1,6 +1,7 @@
 package payments
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -8,6 +9,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -174,39 +178,231 @@ func (d *DummyProvider) VerifyWebhookSignature(headers map[string]string, body [
 	return &evt, nil
 }
 
-// CashfreeProvider implements the Cashfree-ready payment interface and HMAC webhook signature verification.
+// CashfreeProvider implements the Cashfree PG v3 API adapter and HMAC webhook signature verification.
 type CashfreeProvider struct {
-	cfg *config.Config
+	cfg    *config.Config
+	client *http.Client
 }
 
 func NewCashfreeProvider(cfg *config.Config) *CashfreeProvider {
-	return &CashfreeProvider{cfg: cfg}
+	return &CashfreeProvider{
+		cfg:    cfg,
+		client: &http.Client{Timeout: 15 * time.Second},
+	}
 }
 
 func (c *CashfreeProvider) Name() string {
 	return "cashfree"
 }
 
+func (c *CashfreeProvider) baseURL() string {
+	if strings.EqualFold(strings.TrimSpace(c.cfg.CashfreeEnv), "production") || strings.EqualFold(strings.TrimSpace(c.cfg.CashfreeEnv), "prod") {
+		return "https://api.cashfree.com/pg"
+	}
+	return "https://sandbox.cashfree.com/pg"
+}
+
+func (c *CashfreeProvider) doRequest(ctx context.Context, method, path string, payload interface{}) ([]byte, int, error) {
+	if c.cfg.CashfreeAppID == "" || c.cfg.CashfreeSecretKey == "" {
+		return nil, 0, errors.New("cashfree credentials are not configured")
+	}
+	var bodyReader io.Reader
+	if payload != nil {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return nil, 0, err
+		}
+		bodyReader = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL()+path, bodyReader)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("x-client-id", c.cfg.CashfreeAppID)
+	req.Header.Set("x-client-secret", c.cfg.CashfreeSecretKey)
+	req.Header.Set("x-api-version", "2023-08-01")
+	req.Header.Set("Accept", "application/json")
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return nil, 0, fmt.Errorf("cashfree gateway unreachable: %w", err)
+	}
+	defer resp.Body.Close()
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, resp.StatusCode, err
+	}
+	return respBody, resp.StatusCode, nil
+}
+
+func sanitizePhoneForCashfree(raw string) string {
+	var b strings.Builder
+	for _, r := range raw {
+		if r >= '0' && r <= '9' {
+			b.WriteRune(r)
+		}
+	}
+	digits := b.String()
+	if len(digits) > 10 && strings.HasPrefix(digits, "91") {
+		digits = digits[len(digits)-10:]
+	}
+	if len(digits) < 10 {
+		return "9999999999"
+	}
+	return digits
+}
+
 func (c *CashfreeProvider) CreateOrder(ctx context.Context, req OrderRequest) (*OrderResponse, error) {
 	if c.cfg.CashfreeAppID == "" || c.cfg.CashfreeSecretKey == "" {
 		return nil, errors.New("cashfree credentials are not configured")
 	}
-	// Ready for Cashfree PG v3 /pg/orders API call using c.cfg.CashfreeAppID & c.cfg.CashfreeSecretKey.
-	return nil, errors.New("cashfree live HTTP adapter requires configured Cashfree merchant credentials and sandbox/prod API activation")
+	currency := strings.TrimSpace(req.Currency)
+	if currency == "" {
+		currency = "INR"
+	}
+	returnURL := strings.TrimSpace(req.ReturnURL)
+	if returnURL == "" && c.cfg.FrontendURL != "" {
+		returnURL = strings.TrimRight(c.cfg.FrontendURL, "/") + "/dashboard?order_id=" + url.QueryEscape(req.OrderID)
+	}
+	custName := strings.TrimSpace(req.CustomerName)
+	if custName == "" {
+		custName = "Participant"
+	}
+	payload := map[string]interface{}{
+		"order_id":       req.OrderID,
+		"order_amount":   req.AmountINR,
+		"order_currency": currency,
+		"customer_details": map[string]interface{}{
+			"customer_id":    req.CustomerID,
+			"customer_name":  custName,
+			"customer_email": req.CustomerEmail,
+			"customer_phone": sanitizePhoneForCashfree(req.CustomerPhone),
+		},
+	}
+	meta := map[string]string{}
+	if returnURL != "" {
+		meta["return_url"] = returnURL
+	}
+	if strings.TrimSpace(req.NotifyURL) != "" {
+		meta["notify_url"] = strings.TrimSpace(req.NotifyURL)
+	}
+	if len(meta) > 0 {
+		payload["order_meta"] = meta
+	}
+
+	raw, statusCode, err := c.doRequest(ctx, http.MethodPost, "/orders", payload)
+	if err != nil {
+		return nil, err
+	}
+	var parsed struct {
+		CFOrderID        json.RawMessage `json:"cf_order_id"`
+		OrderID          string          `json:"order_id"`
+		PaymentSessionID string          `json:"payment_session_id"`
+		OrderStatus      string          `json:"order_status"`
+		Message          string          `json:"message"`
+	}
+	_ = json.Unmarshal(raw, &parsed)
+	if statusCode < 200 || statusCode >= 300 || parsed.PaymentSessionID == "" {
+		if parsed.Message != "" {
+			return nil, fmt.Errorf("cashfree order creation failed: %s", parsed.Message)
+		}
+		return nil, fmt.Errorf("cashfree order creation failed (HTTP %d)", statusCode)
+	}
+	cfRef := strings.Trim(string(parsed.CFOrderID), `" `)
+	return &OrderResponse{
+		OrderID:           req.OrderID,
+		Provider:          "cashfree",
+		ProviderSessionID: parsed.PaymentSessionID,
+		ProviderReference: cfRef,
+		Status:            "CREATED",
+	}, nil
 }
 
 func (c *CashfreeProvider) VerifyPayment(ctx context.Context, req VerificationRequest) (*VerificationResult, error) {
-	if c.cfg.CashfreeAppID == "" || c.cfg.CashfreeSecretKey == "" {
-		return nil, errors.New("cashfree credentials are not configured")
-	}
-	return nil, errors.New("cashfree verification uses trusted server-side order fetch (/pg/orders/{order_id})")
+	return c.FetchOrderStatus(ctx, req.OrderID)
 }
 
 func (c *CashfreeProvider) FetchOrderStatus(ctx context.Context, orderID string) (*VerificationResult, error) {
 	if c.cfg.CashfreeAppID == "" || c.cfg.CashfreeSecretKey == "" {
 		return nil, errors.New("cashfree credentials are not configured")
 	}
-	return nil, errors.New("cashfree order fetch requires live merchant credentials")
+	orderPath := "/orders/" + url.PathEscape(strings.TrimSpace(orderID))
+	rawOrder, statusCode, err := c.doRequest(ctx, http.MethodGet, orderPath, nil)
+	if err != nil {
+		return nil, err
+	}
+	var ord struct {
+		CFOrderID   json.RawMessage `json:"cf_order_id"`
+		OrderID     string          `json:"order_id"`
+		OrderStatus string          `json:"order_status"`
+		Message     string          `json:"message"`
+	}
+	_ = json.Unmarshal(rawOrder, &ord)
+	if statusCode < 200 || statusCode >= 300 {
+		if ord.Message != "" {
+			return nil, fmt.Errorf("cashfree order status error: %s", ord.Message)
+		}
+		return nil, fmt.Errorf("cashfree order status error (HTTP %d)", statusCode)
+	}
+
+	rawPays, payCode, _ := c.doRequest(ctx, http.MethodGet, orderPath+"/payments", nil)
+	var paymentsList []struct {
+		CFPaymentID   json.RawMessage `json:"cf_payment_id"`
+		PaymentStatus string          `json:"payment_status"`
+		PaymentMsg    string          `json:"payment_message"`
+	}
+	if payCode >= 200 && payCode < 300 {
+		_ = json.Unmarshal(rawPays, &paymentsList)
+	}
+
+	txID := ""
+	failureReason := ""
+	latestPayStatus := ""
+	if len(paymentsList) > 0 {
+		latest := paymentsList[0]
+		for _, p := range paymentsList {
+			if strings.EqualFold(p.PaymentStatus, "SUCCESS") {
+				latest = p
+				break
+			}
+		}
+		txID = strings.Trim(string(latest.CFPaymentID), `" `)
+		latestPayStatus = strings.ToUpper(strings.TrimSpace(latest.PaymentStatus))
+		failureReason = latest.PaymentMsg
+	}
+
+	mapped := "PENDING"
+	switch strings.ToUpper(strings.TrimSpace(ord.OrderStatus)) {
+	case "PAID":
+		mapped = "SUCCESS"
+	case "EXPIRED":
+		mapped = "EXPIRED"
+	case "TERMINATED", "TERMINATION_REQUESTED", "CANCELLED":
+		mapped = "CANCELLED"
+	default:
+		switch latestPayStatus {
+		case "SUCCESS":
+			mapped = "SUCCESS"
+		case "FAILED":
+			mapped = "FAILED"
+		case "CANCELLED", "USER_DROPPED":
+			mapped = "CANCELLED"
+		default:
+			mapped = "PENDING"
+		}
+	}
+
+	return &VerificationResult{
+		OrderID:           orderID,
+		TransactionID:     txID,
+		Provider:          "cashfree",
+		ProviderReference: strings.Trim(string(ord.CFOrderID), `" `),
+		Status:            mapped,
+		FailureReason:     failureReason,
+		RawPayload:        string(rawOrder),
+	}, nil
 }
 
 // VerifyWebhookSignature verifies Cashfree x-webhook-signature = base64(HMAC-SHA256(timestamp + rawBody, webhookSecret)).

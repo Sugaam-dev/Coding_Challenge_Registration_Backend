@@ -210,6 +210,15 @@ func Load() (*Config, error) {
 		if cfg.RedisURL == "" {
 			return nil, fmt.Errorf("configuration error: REDIS_URL is required in production")
 		}
+		if cfg.BootstrapAdminPassword != "" && (len(cfg.BootstrapAdminPassword) < 12 || cfg.BootstrapAdminPassword == "PMrg@1234") {
+			return nil, fmt.Errorf("security violation: weak BOOTSTRAP_ADMIN_PASSWORD cannot be used in production")
+		}
+		for _, orig := range cfg.AllowedOrigins {
+			low := strings.ToLower(orig)
+			if strings.Contains(low, "localhost") || strings.Contains(low, "127.0.0.1") {
+				return nil, fmt.Errorf("security violation: localhost origins are not permitted in production ALLOWED_ORIGINS")
+			}
+		}
 	}
 
 	return cfg, nil

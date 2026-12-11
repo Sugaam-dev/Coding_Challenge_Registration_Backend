@@ -101,7 +101,7 @@ type contactRequest struct {
 func (h *PublicHandler) SubmitContact(w http.ResponseWriter, r *http.Request) {
 	var req contactRequest
 	if err := httputil.DecodeJSON(r, &req); err != nil {
-		httputil.Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid contact request.")
+		httputil.WriteDecodeError(w, err, "Invalid contact request.")
 		return
 	}
 	email, err := services.NormalizeEmail(req.Email)

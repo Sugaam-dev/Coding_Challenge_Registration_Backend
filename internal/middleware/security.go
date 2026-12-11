@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -47,6 +49,29 @@ func MaxBodySize(limitBytes int64) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			r.Body = http.MaxBytesReader(w, r.Body, limitBytes)
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// RecoverJSON catches panics in HTTP handlers and returns a structured JSON 500 error instead of plain text.
+func RecoverJSON(logger ...*slog.Logger) func(http.Handler) http.Handler {
+	var l *slog.Logger
+	if len(logger) > 0 {
+		l = logger[0]
+	}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer func() {
+				if rec := recover(); rec != nil {
+					if l != nil {
+						l.Error("http_handler_panic", "panic", fmt.Sprintf("%v", rec), "path", r.URL.Path, "stack", string(debug.Stack()))
+					} else {
+						slog.Error("http_handler_panic", "panic", fmt.Sprintf("%v", rec), "path", r.URL.Path, "stack", string(debug.Stack()))
+					}
+					httputil.Error(w, http.StatusInternalServerError, "INTERNAL_ERROR", "An unexpected internal server error occurred.")
+				}
+			}()
 			next.ServeHTTP(w, r)
 		})
 	}
@@ -119,28 +144,35 @@ func RateLimitEmail(store database.CacheStore, prefix string, maxRequests int64,
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Body != nil {
 				bodyBytes, err := io.ReadAll(r.Body)
-				if err == nil {
-					r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
-					var payload struct {
-						Email string `json:"email"`
+				if err != nil {
+					var maxBytesErr *http.MaxBytesError
+					if errors.As(err, &maxBytesErr) {
+						httputil.Error(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "Request body exceeds the maximum allowed size (1 MB).")
+						return
 					}
-					if json.Unmarshal(bodyBytes, &payload) == nil {
-						email := strings.ToLower(strings.TrimSpace(payload.Email))
-						if email != "" {
-							key := fmt.Sprintf("rl_email:%s:%s", prefix, auth.HashToken(email))
-							allowed, remaining, retryAfter, rlErr := store.AllowSlidingWindow(r.Context(), key, maxRequests, window)
-							if rlErr == nil {
-								w.Header().Set("X-RateLimit-Limit", strconv.FormatInt(maxRequests, 10))
-								w.Header().Set("X-RateLimit-Remaining", strconv.FormatInt(remaining, 10))
-								if !allowed {
-									secs := int(retryAfter.Seconds())
-									if secs < 1 {
-										secs = 1
-									}
-									w.Header().Set("Retry-After", strconv.Itoa(secs))
-									httputil.Error(w, http.StatusTooManyRequests, "RATE_LIMITED", "Too many attempts for this email. Please try again shortly.")
-									return
+					httputil.Error(w, http.StatusBadRequest, "INVALID_BODY", "Unable to read request body.")
+					return
+				}
+				r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+				var payload struct {
+					Email string `json:"email"`
+				}
+				if json.Unmarshal(bodyBytes, &payload) == nil {
+					email := strings.ToLower(strings.TrimSpace(payload.Email))
+					if email != "" {
+						key := fmt.Sprintf("rl_email:%s:%s", prefix, auth.HashToken(email))
+						allowed, remaining, retryAfter, rlErr := store.AllowSlidingWindow(r.Context(), key, maxRequests, window)
+						if rlErr == nil {
+							w.Header().Set("X-RateLimit-Limit", strconv.FormatInt(maxRequests, 10))
+							w.Header().Set("X-RateLimit-Remaining", strconv.FormatInt(remaining, 10))
+							if !allowed {
+								secs := int(retryAfter.Seconds())
+								if secs < 1 {
+									secs = 1
 								}
+								w.Header().Set("Retry-After", strconv.Itoa(secs))
+								httputil.Error(w, http.StatusTooManyRequests, "RATE_LIMITED", "Too many attempts for this email. Please try again shortly.")
+								return
 							}
 						}
 					}

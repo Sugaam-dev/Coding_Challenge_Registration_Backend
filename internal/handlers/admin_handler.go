@@ -117,7 +117,7 @@ func (h *AdminHandler) ExportRegistrationsCSV(w http.ResponseWriter, r *http.Req
 		WillingToPay:        q.Get("willing_to_pay"),
 		Sort:                q.Get("sort"),
 	}
-	data, err := h.adminSvc.ExportRegistrationsCSV(r.Context(), filter)
+	data, truncated, err := h.adminSvc.ExportRegistrationsCSV(r.Context(), filter)
 	if err != nil {
 		httputil.Error(w, http.StatusInternalServerError, "EXPORT_ERROR", "Failed to export CSV.")
 		return
@@ -130,6 +130,9 @@ func (h *AdminHandler) ExportRegistrationsCSV(w http.ResponseWriter, r *http.Req
 
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", "attachment; filename=\"pmrg-registrations.csv\"")
+	if truncated {
+		w.Header().Set("X-Export-Truncated", "true")
+	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
 }
@@ -167,12 +170,12 @@ func (h *AdminHandler) ReconcilePayment(w http.ResponseWriter, r *http.Request) 
 
 	var req reconcileRequest
 	if err := httputil.DecodeJSON(r, &req); err != nil {
-		httputil.Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid reconciliation payload.")
+		httputil.WriteDecodeError(w, err, "Invalid reconciliation payload.")
 		return
 	}
 	pay, err := h.paySvc.ReconcilePaymentByAdmin(r.Context(), orderID, req.Status, req.TxRef, req.EvidenceNote, aid, claims.Email, httputil.ClientIP(r), r.UserAgent())
 	if err != nil {
-		httputil.Error(w, http.StatusBadRequest, "RECONCILE_ERROR", err.Error())
+		httputil.Error(w, http.StatusBadRequest, "RECONCILE_ERROR", httputil.SafePublicError(err, "Unable to reconcile payment."))
 		return
 	}
 	httputil.JSON(w, http.StatusOK, map[string]interface{}{"payment": pay})
@@ -188,13 +191,13 @@ func (h *AdminHandler) UpdateEventConfig(w http.ResponseWriter, r *http.Request)
 
 	var req services.UpdateEventConfigInput
 	if err := httputil.DecodeJSON(r, &req); err != nil {
-		httputil.Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid event configuration payload.")
+		httputil.WriteDecodeError(w, err, "Invalid event configuration payload.")
 		return
 	}
 
 	updated, err := h.eventSvc.UpdateEventConfig(r.Context(), ev.ID, req)
 	if err != nil {
-		httputil.Error(w, http.StatusInternalServerError, "CONFIG_UPDATE_ERROR", "Failed to update event configuration.")
+		httputil.Error(w, http.StatusBadRequest, "CONFIG_UPDATE_ERROR", httputil.SafePublicError(err, "Failed to update event configuration."))
 		return
 	}
 
@@ -217,12 +220,12 @@ func (h *AdminHandler) UpdateEventTiers(w http.ResponseWriter, r *http.Request) 
 		RegistrationTiers []models.RegistrationTier `json:"registration_tiers"`
 	}
 	if err := httputil.DecodeJSON(r, &req); err != nil {
-		httputil.Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid tiers payload.")
+		httputil.WriteDecodeError(w, err, "Invalid tiers payload.")
 		return
 	}
 	updated, err := h.eventSvc.UpdateEventTiers(r.Context(), ev.ID, req.RegistrationTiers, req.GSTRatePercent)
 	if err != nil {
-		httputil.Error(w, http.StatusBadRequest, "TIERS_UPDATE_ERROR", err.Error())
+		httputil.Error(w, http.StatusBadRequest, "TIERS_UPDATE_ERROR", httputil.SafePublicError(err, "Failed to update registration tiers."))
 		return
 	}
 	if claims != nil {
@@ -245,12 +248,12 @@ func (h *AdminHandler) UpdateEventPrizes(w http.ResponseWriter, r *http.Request)
 		PrizePoolConfirmed *bool               `json:"prize_pool_confirmed"`
 	}
 	if err := httputil.DecodeJSON(r, &req); err != nil {
-		httputil.Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid prizes payload.")
+		httputil.WriteDecodeError(w, err, "Invalid prizes payload.")
 		return
 	}
 	updated, err := h.eventSvc.UpdateEventPrizes(r.Context(), ev.ID, req.Prizes, req.PrizePoolTotalINR, req.PrizePoolConfirmed)
 	if err != nil {
-		httputil.Error(w, http.StatusBadRequest, "PRIZES_UPDATE_ERROR", err.Error())
+		httputil.Error(w, http.StatusBadRequest, "PRIZES_UPDATE_ERROR", httputil.SafePublicError(err, "Failed to update event prizes."))
 		return
 	}
 	if claims != nil {
@@ -271,12 +274,12 @@ func (h *AdminHandler) UpdateEventTimeline(w http.ResponseWriter, r *http.Reques
 		Timeline []models.TimelineStage `json:"timeline"`
 	}
 	if err := httputil.DecodeJSON(r, &req); err != nil {
-		httputil.Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid timeline payload.")
+		httputil.WriteDecodeError(w, err, "Invalid timeline payload.")
 		return
 	}
 	updated, err := h.eventSvc.UpdateEventTimeline(r.Context(), ev.ID, req.Timeline)
 	if err != nil {
-		httputil.Error(w, http.StatusBadRequest, "TIMELINE_UPDATE_ERROR", err.Error())
+		httputil.Error(w, http.StatusBadRequest, "TIMELINE_UPDATE_ERROR", httputil.SafePublicError(err, "Failed to update event timeline."))
 		return
 	}
 	if claims != nil {
@@ -309,12 +312,12 @@ func (h *AdminHandler) CreateChallenge(w http.ResponseWriter, r *http.Request) {
 	}
 	var req services.ChallengeUpsertInput
 	if err := httputil.DecodeJSON(r, &req); err != nil {
-		httputil.Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid challenge payload.")
+		httputil.WriteDecodeError(w, err, "Invalid challenge payload.")
 		return
 	}
 	ch, err := h.eventSvc.CreateChallenge(r.Context(), ev.ID, req)
 	if err != nil {
-		httputil.Error(w, http.StatusBadRequest, "CHALLENGE_CREATE_ERROR", err.Error())
+		httputil.Error(w, http.StatusBadRequest, "CHALLENGE_CREATE_ERROR", httputil.SafePublicError(err, "Failed to create challenge."))
 		return
 	}
 	if claims != nil {
@@ -329,12 +332,12 @@ func (h *AdminHandler) UpdateChallenge(w http.ResponseWriter, r *http.Request) {
 	slug := chi.URLParam(r, "slug")
 	var req services.ChallengeUpsertInput
 	if err := httputil.DecodeJSON(r, &req); err != nil {
-		httputil.Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid challenge update payload.")
+		httputil.WriteDecodeError(w, err, "Invalid challenge update payload.")
 		return
 	}
 	ch, err := h.eventSvc.UpdateChallengeFull(r.Context(), slug, req)
 	if err != nil {
-		httputil.Error(w, http.StatusBadRequest, "CHALLENGE_UPDATE_ERROR", err.Error())
+		httputil.Error(w, http.StatusBadRequest, "CHALLENGE_UPDATE_ERROR", httputil.SafePublicError(err, "Failed to update challenge."))
 		return
 	}
 	if claims != nil {
@@ -449,13 +452,24 @@ func (h *AdminHandler) SendNotification(w http.ResponseWriter, r *http.Request) 
 		httputil.Error(w, http.StatusBadRequest, "INVALID_EMAIL", "Please provide a valid recipient email address.")
 		return
 	}
-	if strings.TrimSpace(req.Message) == "" {
-		httputil.Error(w, http.StatusBadRequest, "MESSAGE_REQUIRED", "Notification message cannot be empty.")
+	title := strings.TrimSpace(req.Title)
+	msg := strings.TrimSpace(req.Message)
+	recipientName := strings.TrimSpace(req.RecipientName)
+	if len(title) > 150 {
+		httputil.Error(w, http.StatusBadRequest, "TITLE_TOO_LONG", "Notification title cannot exceed 150 characters.")
 		return
 	}
-	res := h.notifSvc.SendTemplate(r.Context(), email, strings.TrimSpace(req.RecipientName), notifications.TemplateKey(strings.TrimSpace(req.TemplateKey)), map[string]string{
-		"title":   strings.TrimSpace(req.Title),
-		"message": strings.TrimSpace(req.Message),
+	if len(recipientName) > 150 {
+		httputil.Error(w, http.StatusBadRequest, "NAME_TOO_LONG", "Recipient name cannot exceed 150 characters.")
+		return
+	}
+	if len(msg) < 5 || len(msg) > 2000 {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_MESSAGE", "Notification message must be between 5 and 2000 characters.")
+		return
+	}
+	res := h.notifSvc.SendTemplate(r.Context(), email, recipientName, notifications.TemplateKey(strings.TrimSpace(req.TemplateKey)), map[string]string{
+		"title":   title,
+		"message": msg,
 	})
 	httputil.JSON(w, http.StatusOK, map[string]interface{}{"result": res})
 }
@@ -483,12 +497,12 @@ func (h *AdminHandler) CreateCategory(w http.ResponseWriter, r *http.Request) {
 	}
 	var req services.CategoryUpsertInput
 	if err := httputil.DecodeJSON(r, &req); err != nil {
-		httputil.Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid category payload.")
+		httputil.WriteDecodeError(w, err, "Invalid category payload.")
 		return
 	}
 	cat, err := h.eventSvc.CreateCategory(r.Context(), ev.ID, req)
 	if err != nil {
-		httputil.Error(w, http.StatusBadRequest, "CATEGORY_CREATE_ERROR", err.Error())
+		httputil.Error(w, http.StatusBadRequest, "CATEGORY_CREATE_ERROR", httputil.SafePublicError(err, "Failed to create category."))
 		return
 	}
 	if claims != nil {
@@ -503,12 +517,12 @@ func (h *AdminHandler) UpdateCategory(w http.ResponseWriter, r *http.Request) {
 	slug := chi.URLParam(r, "slug")
 	var req services.CategoryUpsertInput
 	if err := httputil.DecodeJSON(r, &req); err != nil {
-		httputil.Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid category payload.")
+		httputil.WriteDecodeError(w, err, "Invalid category payload.")
 		return
 	}
 	cat, err := h.eventSvc.UpdateCategory(r.Context(), slug, req)
 	if err != nil {
-		httputil.Error(w, http.StatusBadRequest, "CATEGORY_UPDATE_ERROR", err.Error())
+		httputil.Error(w, http.StatusBadRequest, "CATEGORY_UPDATE_ERROR", httputil.SafePublicError(err, "Failed to update category."))
 		return
 	}
 	if claims != nil {
@@ -522,7 +536,7 @@ func (h *AdminHandler) DeleteCategory(w http.ResponseWriter, r *http.Request) {
 	claims, _ := middleware.GetClaims(r.Context())
 	slug := chi.URLParam(r, "slug")
 	if err := h.eventSvc.DeleteCategory(r.Context(), slug); err != nil {
-		httputil.Error(w, http.StatusBadRequest, "CATEGORY_DELETE_ERROR", err.Error())
+		httputil.Error(w, http.StatusBadRequest, "CATEGORY_DELETE_ERROR", httputil.SafePublicError(err, "Failed to delete category."))
 		return
 	}
 	if claims != nil {
@@ -570,7 +584,7 @@ func (h *AdminHandler) ReviewSubmission(w http.ResponseWriter, r *http.Request) 
 	}
 	var req reviewSubmissionReq
 	if err := httputil.DecodeJSON(r, &req); err != nil {
-		httputil.Error(w, http.StatusBadRequest, "INVALID_JSON", "Invalid review payload.")
+		httputil.WriteDecodeError(w, err, "Invalid review payload.")
 		return
 	}
 	var aid uuid.UUID
@@ -581,7 +595,7 @@ func (h *AdminHandler) ReviewSubmission(w http.ResponseWriter, r *http.Request) 
 	}
 	sub, err := h.subSvc.ReviewAdmin(r.Context(), subID, aid, aEmail, req.ReviewStatus, req.Score, req.ReviewerNotes, httputil.ClientIP(r), r.UserAgent())
 	if err != nil {
-		httputil.Error(w, http.StatusBadRequest, "REVIEW_ERROR", err.Error())
+		httputil.Error(w, http.StatusBadRequest, "REVIEW_ERROR", httputil.SafePublicError(err, "Failed to review submission."))
 		return
 	}
 	httputil.JSON(w, http.StatusOK, map[string]interface{}{"submission": sub})
@@ -640,4 +654,195 @@ func (h *AdminHandler) BulkUpdatePaymentAccess(w http.ResponseWriter, r *http.Re
 	}
 	h.analyticsSvc.InvalidateOverviewCache(r.Context())
 	httputil.JSON(w, http.StatusOK, map[string]interface{}{"result": res})
+}
+
+func (h *AdminHandler) ListUsers(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	page, _ := strconv.Atoi(q.Get("page"))
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	users, total, err := h.adminSvc.ListUsers(r.Context(), q.Get("q"), page, limit)
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "USER_LIST_ERROR", "Failed to list users.")
+		return
+	}
+	if page <= 0 {
+		page = 1
+	}
+	if limit <= 0 || limit > 100 {
+		limit = 25
+	}
+	httputil.JSONWithMeta(w, http.StatusOK, map[string]interface{}{"users": users}, map[string]interface{}{
+		"total": total,
+		"page":  page,
+		"limit": limit,
+	})
+}
+
+func (h *AdminHandler) GetUserDeletePreview(w http.ResponseWriter, r *http.Request) {
+	userID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_ID", "Invalid user ID.")
+		return
+	}
+	preview, err := h.adminSvc.GetUserDeletePreview(r.Context(), userID)
+	if err != nil {
+		if errors.Is(err, services.ErrUserNotFound) {
+			httputil.Error(w, http.StatusNotFound, "NOT_FOUND", err.Error())
+			return
+		}
+		httputil.Error(w, http.StatusInternalServerError, "USER_PREVIEW_ERROR", "Failed to load user delete preview.")
+		return
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"preview": preview})
+}
+
+func (h *AdminHandler) DeleteUser(w http.ResponseWriter, r *http.Request) {
+	claims, ok := middleware.GetClaims(r.Context())
+	if !ok {
+		httputil.Error(w, http.StatusUnauthorized, "ADMIN_UNAUTHORIZED", "Admin authentication required.")
+		return
+	}
+	aid, _ := uuid.Parse(claims.UserID)
+	userID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_ID", "Invalid user ID.")
+		return
+	}
+	deleted, err := h.adminSvc.DeleteUserForce(r.Context(), userID, aid, claims.Email, httputil.ClientIP(r), r.UserAgent())
+	if err != nil {
+		if errors.Is(err, services.ErrUserNotFound) {
+			httputil.Error(w, http.StatusNotFound, "NOT_FOUND", err.Error())
+			return
+		}
+		httputil.Error(w, http.StatusInternalServerError, "USER_DELETE_ERROR", "Failed to delete user.")
+		return
+	}
+	h.analyticsSvc.InvalidateOverviewCache(r.Context())
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{
+		"deleted": deleted,
+		"message": "User and all associated records deleted.",
+	})
+}
+
+func (h *AdminHandler) ListAdmins(w http.ResponseWriter, r *http.Request) {
+	claims, ok := middleware.GetClaims(r.Context())
+	if !ok {
+		httputil.Error(w, http.StatusUnauthorized, "ADMIN_UNAUTHORIZED", "Admin authentication required.")
+		return
+	}
+	aid, _ := uuid.Parse(claims.UserID)
+	admins, err := h.adminSvc.ListAdmins(r.Context(), aid)
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "ADMIN_LIST_ERROR", "Failed to list admin accounts.")
+		return
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"admins": admins})
+}
+
+func (h *AdminHandler) GetAdminDeletePreview(w http.ResponseWriter, r *http.Request) {
+	claims, ok := middleware.GetClaims(r.Context())
+	if !ok {
+		httputil.Error(w, http.StatusUnauthorized, "ADMIN_UNAUTHORIZED", "Admin authentication required.")
+		return
+	}
+	aid, _ := uuid.Parse(claims.UserID)
+	targetID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_ID", "Invalid admin ID.")
+		return
+	}
+	preview, err := h.adminSvc.GetAdminDeletePreview(r.Context(), targetID, aid)
+	if err != nil {
+		if errors.Is(err, services.ErrAdminNotFound) {
+			httputil.Error(w, http.StatusNotFound, "NOT_FOUND", err.Error())
+			return
+		}
+		httputil.Error(w, http.StatusInternalServerError, "ADMIN_PREVIEW_ERROR", "Failed to load admin delete preview.")
+		return
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"preview": preview})
+}
+
+func (h *AdminHandler) DeleteAdmin(w http.ResponseWriter, r *http.Request) {
+	claims, ok := middleware.GetClaims(r.Context())
+	if !ok {
+		httputil.Error(w, http.StatusUnauthorized, "ADMIN_UNAUTHORIZED", "Admin authentication required.")
+		return
+	}
+	aid, _ := uuid.Parse(claims.UserID)
+	targetID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_ID", "Invalid admin ID.")
+		return
+	}
+	deleted, err := h.adminSvc.DeleteAdminForce(r.Context(), targetID, aid, claims.Email, httputil.ClientIP(r), r.UserAgent())
+	if err != nil {
+		if errors.Is(err, services.ErrAdminNotFound) {
+			httputil.Error(w, http.StatusNotFound, "NOT_FOUND", err.Error())
+			return
+		}
+		if errors.Is(err, services.ErrCannotDeleteSelf) || errors.Is(err, services.ErrLastSuperAdmin) {
+			httputil.Error(w, http.StatusBadRequest, "ADMIN_DELETE_BLOCKED", err.Error())
+			return
+		}
+		httputil.Error(w, http.StatusInternalServerError, "ADMIN_DELETE_ERROR", "Failed to delete admin account.")
+		return
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{
+		"deleted": deleted,
+		"message": "Admin account deleted.",
+	})
+}
+
+func (h *AdminHandler) CreateAdmin(w http.ResponseWriter, r *http.Request) {
+	claims, ok := middleware.GetClaims(r.Context())
+	if !ok {
+		httputil.Error(w, http.StatusUnauthorized, "ADMIN_UNAUTHORIZED", "Admin authentication required.")
+		return
+	}
+	aid, _ := uuid.Parse(claims.UserID)
+	var req services.CreateAdminInput
+	if err := httputil.DecodeJSON(r, &req); err != nil {
+		httputil.WriteDecodeError(w, err, "Invalid admin creation payload.")
+		return
+	}
+	created, err := h.adminSvc.CreateAdminAccount(r.Context(), req, aid, claims.Email, httputil.ClientIP(r), r.UserAgent())
+	if err != nil {
+		if errors.Is(err, services.ErrAdminEmailExists) {
+			httputil.Error(w, http.StatusConflict, "ADMIN_EXISTS", err.Error())
+			return
+		}
+		httputil.Error(w, http.StatusBadRequest, "ADMIN_CREATE_ERROR", httputil.SafePublicError(err, "Failed to create admin account."))
+		return
+	}
+	httputil.JSON(w, http.StatusCreated, map[string]interface{}{"admin": created})
+}
+
+func (h *AdminHandler) UpdateAdmin(w http.ResponseWriter, r *http.Request) {
+	claims, ok := middleware.GetClaims(r.Context())
+	if !ok {
+		httputil.Error(w, http.StatusUnauthorized, "ADMIN_UNAUTHORIZED", "Admin authentication required.")
+		return
+	}
+	aid, _ := uuid.Parse(claims.UserID)
+	targetID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_ID", "Invalid admin ID.")
+		return
+	}
+	var req services.UpdateAdminInput
+	if err := httputil.DecodeJSON(r, &req); err != nil {
+		httputil.WriteDecodeError(w, err, "Invalid admin update payload.")
+		return
+	}
+	updated, err := h.adminSvc.UpdateAdminAccount(r.Context(), targetID, req, aid, claims.Email, httputil.ClientIP(r), r.UserAgent())
+	if err != nil {
+		if errors.Is(err, services.ErrAdminNotFound) {
+			httputil.Error(w, http.StatusNotFound, "NOT_FOUND", err.Error())
+			return
+		}
+		httputil.Error(w, http.StatusBadRequest, "ADMIN_UPDATE_ERROR", httputil.SafePublicError(err, "Failed to update admin account."))
+		return
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"admin": updated})
 }

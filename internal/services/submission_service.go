@@ -2,9 +2,11 @@ package services
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -71,16 +73,41 @@ func (s *SubmissionService) UpsertParticipantSubmission(ctx context.Context, reg
 
 	var regStatus, selStatus, leaderEmail, teamName, regCode string
 	var initFee, selFee, initPaid, selPaid int
+	var eventID uuid.UUID
 	err = s.pool.QueryRow(ctx, `
-		SELECT registration_status, selection_status, team_leader_email, COALESCE(team_name, ''), registration_code,
+		SELECT event_id, registration_status, selection_status, team_leader_email, COALESCE(team_name, ''), registration_code,
 		       initial_fee_inr, selection_fee_inr, initial_paid_amount, selection_paid_amount
 		FROM registrations WHERE id = $1
-	`, regID).Scan(&regStatus, &selStatus, &leaderEmail, &teamName, &regCode, &initFee, &selFee, &initPaid, &selPaid)
+	`, regID).Scan(&eventID, &regStatus, &selStatus, &leaderEmail, &teamName, &regCode, &initFee, &selFee, &initPaid, &selPaid)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrRegistrationNotFound
 		}
 		return nil, err
+	}
+
+	// Enforce optional Round 1 / Round 2 cutoff if configured in events.timeline_json.
+	var timelineRaw []byte
+	if tErr := s.pool.QueryRow(ctx, `SELECT timeline_json FROM events WHERE id = $1`, eventID).Scan(&timelineRaw); tErr == nil && len(timelineRaw) > 0 {
+		var stages []models.TimelineStage
+		if json.Unmarshal(timelineRaw, &stages) == nil {
+			targetKey := fmt.Sprintf("round %d", in.RoundNumber)
+			targetAlt := fmt.Sprintf("round_%d", in.RoundNumber)
+			for _, st := range stages {
+				if strings.TrimSpace(st.DeadlineAt) == "" {
+					continue
+				}
+				combined := strings.ToLower(st.Stage + " " + st.Title)
+				if strings.Contains(combined, targetKey) || strings.Contains(combined, targetAlt) {
+					if dl, pErr := time.Parse(time.RFC3339, strings.TrimSpace(st.DeadlineAt)); pErr == nil {
+						if time.Now().UTC().After(dl) {
+							return nil, fmt.Errorf("Round %d submission deadline (%s) has passed", in.RoundNumber, dl.Format("02 Jan 2006 15:04 UTC"))
+						}
+					}
+					break
+				}
+			}
+		}
 	}
 
 	if in.RoundNumber == 1 {

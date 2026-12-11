@@ -2,9 +2,13 @@ package httputil
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"net"
 	"net/http"
 	"strings"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type APIResponse struct {
@@ -64,6 +68,43 @@ func DecodeJSON(r *http.Request, dst interface{}) error {
 
 func DecodeJSONLenient(r *http.Request, dst interface{}) error {
 	return json.NewDecoder(r.Body).Decode(dst)
+}
+
+// WriteDecodeError writes an HTTP 413 for oversized payloads or 400 for malformed/empty JSON bodies.
+func WriteDecodeError(w http.ResponseWriter, err error, defaultMsg string) {
+	var maxBytesErr *http.MaxBytesError
+	if errors.As(err, &maxBytesErr) {
+		Error(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "Request body exceeds the maximum allowed size (1 MB).")
+		return
+	}
+	if errors.Is(err, io.EOF) {
+		Error(w, http.StatusBadRequest, "EMPTY_BODY", "Request body cannot be empty.")
+		return
+	}
+	Error(w, http.StatusBadRequest, "INVALID_JSON", defaultMsg)
+}
+
+// SafePublicError prevents internal SQL/pgx/network error details from leaking to API clients.
+func SafePublicError(err error, fallback string) string {
+	if err == nil {
+		return fallback
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return fallback
+	}
+	msg := err.Error()
+	lower := strings.ToLower(msg)
+	for _, sensitive := range []string{
+		"sqlstate", "pgconn", "pgx", "relation ", "column ", "syntax error at",
+		"dial tcp", "connection refused", "context deadline exceeded", "context canceled",
+		"broken pipe", "eof",
+	} {
+		if strings.Contains(lower, sensitive) {
+			return fallback
+		}
+	}
+	return msg
 }
 
 var configuredTrustedProxies []*net.IPNet
