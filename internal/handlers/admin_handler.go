@@ -141,7 +141,15 @@ func (h *AdminHandler) ListPayments(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	page, _ := strconv.Atoi(q.Get("page"))
 	limit, _ := strconv.Atoi(q.Get("limit"))
-	items, total, err := h.adminSvc.ListPayments(r.Context(), q.Get("status"), page, limit)
+	items, total, err := h.adminSvc.ListPayments(
+		r.Context(),
+		q.Get("status"),
+		q.Get("challenge_slug"),
+		q.Get("payment_stage"),
+		q.Get("search"),
+		page,
+		limit,
+	)
 	if err != nil {
 		httputil.Error(w, http.StatusInternalServerError, "PAYMENT_LIST_ERROR", "Failed to list payments.")
 		return
@@ -179,6 +187,78 @@ func (h *AdminHandler) ReconcilePayment(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	httputil.JSON(w, http.StatusOK, map[string]interface{}{"payment": pay})
+}
+
+type refundRequest struct {
+	AmountINR int    `json:"amount_inr"`
+	Reason    string `json:"reason"`
+}
+
+func (h *AdminHandler) InitiateRefund(w http.ResponseWriter, r *http.Request) {
+	claims, ok := middleware.GetClaims(r.Context())
+	if !ok {
+		httputil.Error(w, http.StatusUnauthorized, "ADMIN_UNAUTHORIZED", "Admin authentication required.")
+		return
+	}
+	aid, _ := uuid.Parse(claims.UserID)
+	orderID := chi.URLParam(r, "order_id")
+
+	var req refundRequest
+	if err := httputil.DecodeJSON(r, &req); err != nil {
+		httputil.WriteDecodeError(w, err, "Invalid refund payload.")
+		return
+	}
+	pay, err := h.paySvc.InitiateRefundByAdmin(r.Context(), orderID, req.AmountINR, req.Reason, aid, claims.Email, httputil.ClientIP(r), r.UserAgent())
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "REFUND_ERROR", httputil.SafePublicError(err, "Unable to initiate refund."))
+		return
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"payment": pay})
+}
+
+func (h *AdminHandler) ListPaymentExceptions(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	page, _ := strconv.Atoi(q.Get("page"))
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	onlyOpen := strings.ToLower(q.Get("only_open")) != "false"
+	items, total, err := h.paySvc.ListPaymentExceptions(r.Context(), onlyOpen, page, limit)
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "PAYMENT_EXCEPTION_ERROR", "Unable to load payment exceptions.")
+		return
+	}
+	httputil.JSONWithMeta(w, http.StatusOK, map[string]interface{}{"exceptions": items}, map[string]interface{}{
+		"total": total,
+		"page":  page,
+		"limit": limit,
+	})
+}
+
+type resolveExceptionRequest struct {
+	Note string `json:"note"`
+}
+
+func (h *AdminHandler) ResolvePaymentException(w http.ResponseWriter, r *http.Request) {
+	claims, ok := middleware.GetClaims(r.Context())
+	if !ok {
+		httputil.Error(w, http.StatusUnauthorized, "ADMIN_UNAUTHORIZED", "Admin authentication required.")
+		return
+	}
+	aid, _ := uuid.Parse(claims.UserID)
+	exID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_ID", "Invalid exception ID.")
+		return
+	}
+	var req resolveExceptionRequest
+	if err := httputil.DecodeJSON(r, &req); err != nil {
+		httputil.WriteDecodeError(w, err, "Invalid exception resolution payload.")
+		return
+	}
+	if err := h.paySvc.ResolvePaymentException(r.Context(), exID, aid, claims.Email, req.Note, httputil.ClientIP(r), r.UserAgent()); err != nil {
+		httputil.Error(w, http.StatusBadRequest, "PAYMENT_EXCEPTION_RESOLVE_ERROR", httputil.SafePublicError(err, "Unable to resolve payment exception."))
+		return
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"resolved": true})
 }
 
 func (h *AdminHandler) UpdateEventConfig(w http.ResponseWriter, r *http.Request) {
@@ -285,6 +365,372 @@ func (h *AdminHandler) UpdateEventTimeline(w http.ResponseWriter, r *http.Reques
 	if claims != nil {
 		aid, _ := uuid.Parse(claims.UserID)
 		h.auditSvc.Log(r.Context(), "admin", &aid, claims.Email, "admin_update_event_timeline", "event", ev.ID.String(), req, httputil.ClientIP(r), r.UserAgent())
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"event": updated})
+}
+
+// ---------- Normalized Event Collection CRUD (FAQs, Timeline Stages, Prizes, Pricing Tiers) ----------
+
+func (h *AdminHandler) ListEventFAQs(w http.ResponseWriter, r *http.Request) {
+	ev, err := h.eventSvc.GetPrimaryEvent(r.Context())
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "EVENT_ERROR", "Event not found.")
+		return
+	}
+	items, err := h.eventSvc.ListFAQs(r.Context(), ev.ID)
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "FAQ_LIST_ERROR", "Failed to load FAQs.")
+		return
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"faqs": items})
+}
+
+func (h *AdminHandler) CreateEventFAQ(w http.ResponseWriter, r *http.Request) {
+	claims, _ := middleware.GetClaims(r.Context())
+	ev, err := h.eventSvc.GetPrimaryEvent(r.Context())
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "EVENT_ERROR", "Event not found.")
+		return
+	}
+	var req services.EventFAQInput
+	if err := httputil.DecodeJSON(r, &req); err != nil {
+		httputil.WriteDecodeError(w, err, "Invalid FAQ payload.")
+		return
+	}
+	item, updated, err := h.eventSvc.CreateFAQ(r.Context(), ev.ID, req)
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "FAQ_CREATE_ERROR", httputil.SafePublicError(err, "Failed to create FAQ."))
+		return
+	}
+	if claims != nil {
+		aid, _ := uuid.Parse(claims.UserID)
+		h.auditSvc.Log(r.Context(), "admin", &aid, claims.Email, "admin_create_event_faq", "event_faq", item.ID.String(), req, httputil.ClientIP(r), r.UserAgent())
+	}
+	httputil.JSON(w, http.StatusCreated, map[string]interface{}{"faq": item, "event": updated})
+}
+
+func (h *AdminHandler) UpdateEventFAQ(w http.ResponseWriter, r *http.Request) {
+	claims, _ := middleware.GetClaims(r.Context())
+	ev, err := h.eventSvc.GetPrimaryEvent(r.Context())
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "EVENT_ERROR", "Event not found.")
+		return
+	}
+	faqID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_ID", "Invalid FAQ ID.")
+		return
+	}
+	var req services.EventFAQInput
+	if err := httputil.DecodeJSON(r, &req); err != nil {
+		httputil.WriteDecodeError(w, err, "Invalid FAQ payload.")
+		return
+	}
+	item, updated, err := h.eventSvc.UpdateFAQ(r.Context(), ev.ID, faqID, req)
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "FAQ_UPDATE_ERROR", httputil.SafePublicError(err, "Failed to update FAQ."))
+		return
+	}
+	if claims != nil {
+		aid, _ := uuid.Parse(claims.UserID)
+		h.auditSvc.Log(r.Context(), "admin", &aid, claims.Email, "admin_update_event_faq", "event_faq", faqID.String(), req, httputil.ClientIP(r), r.UserAgent())
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"faq": item, "event": updated})
+}
+
+func (h *AdminHandler) DeleteEventFAQ(w http.ResponseWriter, r *http.Request) {
+	claims, _ := middleware.GetClaims(r.Context())
+	ev, err := h.eventSvc.GetPrimaryEvent(r.Context())
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "EVENT_ERROR", "Event not found.")
+		return
+	}
+	faqID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_ID", "Invalid FAQ ID.")
+		return
+	}
+	updated, err := h.eventSvc.DeleteFAQ(r.Context(), ev.ID, faqID)
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "FAQ_DELETE_ERROR", httputil.SafePublicError(err, "Failed to delete FAQ."))
+		return
+	}
+	if claims != nil {
+		aid, _ := uuid.Parse(claims.UserID)
+		h.auditSvc.Log(r.Context(), "admin", &aid, claims.Email, "admin_delete_event_faq", "event_faq", faqID.String(), nil, httputil.ClientIP(r), r.UserAgent())
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"event": updated})
+}
+
+func (h *AdminHandler) ListEventTimelineStages(w http.ResponseWriter, r *http.Request) {
+	ev, err := h.eventSvc.GetPrimaryEvent(r.Context())
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "EVENT_ERROR", "Event not found.")
+		return
+	}
+	items, err := h.eventSvc.ListTimelineStages(r.Context(), ev.ID)
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "TIMELINE_LIST_ERROR", "Failed to load timeline stages.")
+		return
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"timeline": items})
+}
+
+func (h *AdminHandler) CreateEventTimelineStage(w http.ResponseWriter, r *http.Request) {
+	claims, _ := middleware.GetClaims(r.Context())
+	ev, err := h.eventSvc.GetPrimaryEvent(r.Context())
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "EVENT_ERROR", "Event not found.")
+		return
+	}
+	var req services.EventTimelineInput
+	if err := httputil.DecodeJSON(r, &req); err != nil {
+		httputil.WriteDecodeError(w, err, "Invalid timeline stage payload.")
+		return
+	}
+	item, updated, err := h.eventSvc.CreateTimelineStage(r.Context(), ev.ID, req)
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "TIMELINE_CREATE_ERROR", httputil.SafePublicError(err, "Failed to create timeline stage."))
+		return
+	}
+	if claims != nil {
+		aid, _ := uuid.Parse(claims.UserID)
+		h.auditSvc.Log(r.Context(), "admin", &aid, claims.Email, "admin_create_timeline_stage", "event_timeline", item.ID.String(), req, httputil.ClientIP(r), r.UserAgent())
+	}
+	httputil.JSON(w, http.StatusCreated, map[string]interface{}{"stage": item, "event": updated})
+}
+
+func (h *AdminHandler) UpdateEventTimelineStage(w http.ResponseWriter, r *http.Request) {
+	claims, _ := middleware.GetClaims(r.Context())
+	ev, err := h.eventSvc.GetPrimaryEvent(r.Context())
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "EVENT_ERROR", "Event not found.")
+		return
+	}
+	stageID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_ID", "Invalid timeline stage ID.")
+		return
+	}
+	var req services.EventTimelineInput
+	if err := httputil.DecodeJSON(r, &req); err != nil {
+		httputil.WriteDecodeError(w, err, "Invalid timeline stage payload.")
+		return
+	}
+	item, updated, err := h.eventSvc.UpdateTimelineStage(r.Context(), ev.ID, stageID, req)
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "TIMELINE_UPDATE_ERROR", httputil.SafePublicError(err, "Failed to update timeline stage."))
+		return
+	}
+	if claims != nil {
+		aid, _ := uuid.Parse(claims.UserID)
+		h.auditSvc.Log(r.Context(), "admin", &aid, claims.Email, "admin_update_timeline_stage", "event_timeline", stageID.String(), req, httputil.ClientIP(r), r.UserAgent())
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"stage": item, "event": updated})
+}
+
+func (h *AdminHandler) DeleteEventTimelineStage(w http.ResponseWriter, r *http.Request) {
+	claims, _ := middleware.GetClaims(r.Context())
+	ev, err := h.eventSvc.GetPrimaryEvent(r.Context())
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "EVENT_ERROR", "Event not found.")
+		return
+	}
+	stageID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_ID", "Invalid timeline stage ID.")
+		return
+	}
+	updated, err := h.eventSvc.DeleteTimelineStage(r.Context(), ev.ID, stageID)
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "TIMELINE_DELETE_ERROR", httputil.SafePublicError(err, "Failed to delete timeline stage."))
+		return
+	}
+	if claims != nil {
+		aid, _ := uuid.Parse(claims.UserID)
+		h.auditSvc.Log(r.Context(), "admin", &aid, claims.Email, "admin_delete_timeline_stage", "event_timeline", stageID.String(), nil, httputil.ClientIP(r), r.UserAgent())
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"event": updated})
+}
+
+func (h *AdminHandler) ListEventPrizes(w http.ResponseWriter, r *http.Request) {
+	ev, err := h.eventSvc.GetPrimaryEvent(r.Context())
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "EVENT_ERROR", "Event not found.")
+		return
+	}
+	items, err := h.eventSvc.ListPrizes(r.Context(), ev.ID)
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "PRIZE_LIST_ERROR", "Failed to load prizes.")
+		return
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"prizes": items})
+}
+
+func (h *AdminHandler) CreateEventPrize(w http.ResponseWriter, r *http.Request) {
+	claims, _ := middleware.GetClaims(r.Context())
+	ev, err := h.eventSvc.GetPrimaryEvent(r.Context())
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "EVENT_ERROR", "Event not found.")
+		return
+	}
+	var req services.EventPrizeInput
+	if err := httputil.DecodeJSON(r, &req); err != nil {
+		httputil.WriteDecodeError(w, err, "Invalid prize payload.")
+		return
+	}
+	item, updated, err := h.eventSvc.CreatePrize(r.Context(), ev.ID, req)
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "PRIZE_CREATE_ERROR", httputil.SafePublicError(err, "Failed to create prize."))
+		return
+	}
+	if claims != nil {
+		aid, _ := uuid.Parse(claims.UserID)
+		h.auditSvc.Log(r.Context(), "admin", &aid, claims.Email, "admin_create_event_prize", "event_prize", item.ID.String(), req, httputil.ClientIP(r), r.UserAgent())
+	}
+	httputil.JSON(w, http.StatusCreated, map[string]interface{}{"prize": item, "event": updated})
+}
+
+func (h *AdminHandler) UpdateEventPrize(w http.ResponseWriter, r *http.Request) {
+	claims, _ := middleware.GetClaims(r.Context())
+	ev, err := h.eventSvc.GetPrimaryEvent(r.Context())
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "EVENT_ERROR", "Event not found.")
+		return
+	}
+	prizeID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_ID", "Invalid prize ID.")
+		return
+	}
+	var req services.EventPrizeInput
+	if err := httputil.DecodeJSON(r, &req); err != nil {
+		httputil.WriteDecodeError(w, err, "Invalid prize payload.")
+		return
+	}
+	item, updated, err := h.eventSvc.UpdatePrize(r.Context(), ev.ID, prizeID, req)
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "PRIZE_UPDATE_ERROR", httputil.SafePublicError(err, "Failed to update prize."))
+		return
+	}
+	if claims != nil {
+		aid, _ := uuid.Parse(claims.UserID)
+		h.auditSvc.Log(r.Context(), "admin", &aid, claims.Email, "admin_update_event_prize", "event_prize", prizeID.String(), req, httputil.ClientIP(r), r.UserAgent())
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"prize": item, "event": updated})
+}
+
+func (h *AdminHandler) DeleteEventPrize(w http.ResponseWriter, r *http.Request) {
+	claims, _ := middleware.GetClaims(r.Context())
+	ev, err := h.eventSvc.GetPrimaryEvent(r.Context())
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "EVENT_ERROR", "Event not found.")
+		return
+	}
+	prizeID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_ID", "Invalid prize ID.")
+		return
+	}
+	updated, err := h.eventSvc.DeletePrize(r.Context(), ev.ID, prizeID)
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "PRIZE_DELETE_ERROR", httputil.SafePublicError(err, "Failed to delete prize."))
+		return
+	}
+	if claims != nil {
+		aid, _ := uuid.Parse(claims.UserID)
+		h.auditSvc.Log(r.Context(), "admin", &aid, claims.Email, "admin_delete_event_prize", "event_prize", prizeID.String(), nil, httputil.ClientIP(r), r.UserAgent())
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"event": updated})
+}
+
+func (h *AdminHandler) ListEventTiers(w http.ResponseWriter, r *http.Request) {
+	ev, err := h.eventSvc.GetPrimaryEvent(r.Context())
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "EVENT_ERROR", "Event not found.")
+		return
+	}
+	items, err := h.eventSvc.ListTiers(r.Context(), ev.ID)
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "TIER_LIST_ERROR", "Failed to load pricing tiers.")
+		return
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"tiers": items})
+}
+
+func (h *AdminHandler) CreateEventTier(w http.ResponseWriter, r *http.Request) {
+	claims, _ := middleware.GetClaims(r.Context())
+	ev, err := h.eventSvc.GetPrimaryEvent(r.Context())
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "EVENT_ERROR", "Event not found.")
+		return
+	}
+	var req services.EventTierInput
+	if err := httputil.DecodeJSON(r, &req); err != nil {
+		httputil.WriteDecodeError(w, err, "Invalid pricing tier payload.")
+		return
+	}
+	item, updated, err := h.eventSvc.CreateTier(r.Context(), ev.ID, req)
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "TIER_CREATE_ERROR", httputil.SafePublicError(err, "Failed to create pricing tier."))
+		return
+	}
+	if claims != nil {
+		aid, _ := uuid.Parse(claims.UserID)
+		h.auditSvc.Log(r.Context(), "admin", &aid, claims.Email, "admin_create_event_tier", "event_tier", item.ID.String(), req, httputil.ClientIP(r), r.UserAgent())
+	}
+	httputil.JSON(w, http.StatusCreated, map[string]interface{}{"tier": item, "event": updated})
+}
+
+func (h *AdminHandler) UpdateEventTier(w http.ResponseWriter, r *http.Request) {
+	claims, _ := middleware.GetClaims(r.Context())
+	ev, err := h.eventSvc.GetPrimaryEvent(r.Context())
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "EVENT_ERROR", "Event not found.")
+		return
+	}
+	tierID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_ID", "Invalid tier ID.")
+		return
+	}
+	var req services.EventTierInput
+	if err := httputil.DecodeJSON(r, &req); err != nil {
+		httputil.WriteDecodeError(w, err, "Invalid pricing tier payload.")
+		return
+	}
+	item, updated, err := h.eventSvc.UpdateTier(r.Context(), ev.ID, tierID, req)
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "TIER_UPDATE_ERROR", httputil.SafePublicError(err, "Failed to update pricing tier."))
+		return
+	}
+	if claims != nil {
+		aid, _ := uuid.Parse(claims.UserID)
+		h.auditSvc.Log(r.Context(), "admin", &aid, claims.Email, "admin_update_event_tier", "event_tier", tierID.String(), req, httputil.ClientIP(r), r.UserAgent())
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"tier": item, "event": updated})
+}
+
+func (h *AdminHandler) DeleteEventTier(w http.ResponseWriter, r *http.Request) {
+	claims, _ := middleware.GetClaims(r.Context())
+	ev, err := h.eventSvc.GetPrimaryEvent(r.Context())
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "EVENT_ERROR", "Event not found.")
+		return
+	}
+	tierID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_ID", "Invalid tier ID.")
+		return
+	}
+	updated, err := h.eventSvc.DeleteTier(r.Context(), ev.ID, tierID)
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "TIER_DELETE_ERROR", httputil.SafePublicError(err, "Failed to delete pricing tier."))
+		return
+	}
+	if claims != nil {
+		aid, _ := uuid.Parse(claims.UserID)
+		h.auditSvc.Log(r.Context(), "admin", &aid, claims.Email, "admin_delete_event_tier", "event_tier", tierID.String(), nil, httputil.ClientIP(r), r.UserAgent())
 	}
 	httputil.JSON(w, http.StatusOK, map[string]interface{}{"event": updated})
 }

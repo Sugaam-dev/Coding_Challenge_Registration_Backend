@@ -341,15 +341,21 @@ func (h *AuthHandler) Refresh(w http.ResponseWriter, r *http.Request) {
 	}
 	user, tokens, err := h.authSvc.RefreshParticipantSession(r.Context(), cookie.Value, httputil.ClientIP(r), r.UserAgent())
 	if err != nil {
-		auth.ClearAuthCookies(w, h.cfg, auth.ActorParticipant)
 		if errors.Is(err, services.ErrRefreshReuse) {
+			auth.ClearAuthCookies(w, h.cfg, auth.ActorParticipant)
 			httputil.Error(w, http.StatusUnauthorized, "TOKEN_REUSE_DETECTED", "Security notice: session revoked due to token reuse.")
 			return
 		}
-		httputil.Error(w, http.StatusUnauthorized, "REFRESH_FAILED", "Session expired. Please sign in again.")
+		if errors.Is(err, services.ErrRefreshInvalid) {
+			auth.ClearAuthCookies(w, h.cfg, auth.ActorParticipant)
+			httputil.Error(w, http.StatusUnauthorized, "REFRESH_FAILED", "Session expired. Please sign in again.")
+			return
+		}
+		httputil.Error(w, http.StatusServiceUnavailable, "REFRESH_UNAVAILABLE", "Temporary error refreshing session. Please retry.")
 		return
 	}
 	auth.SetAuthCookies(w, h.cfg, auth.ActorParticipant, tokens.AccessToken, tokens.RefreshToken)
+	_, _ = auth.IssueCSRFCookie(w, h.cfg)
 	httputil.JSON(w, http.StatusOK, map[string]interface{}{
 		"user":       user,
 		"session_id": tokens.SessionID,
@@ -522,11 +528,16 @@ func (h *AuthHandler) AdminRefresh(w http.ResponseWriter, r *http.Request) {
 	}
 	admin, tokens, err := h.authSvc.RefreshAdminSession(r.Context(), cookie.Value, httputil.ClientIP(r), r.UserAgent())
 	if err != nil {
-		auth.ClearAuthCookies(w, h.cfg, auth.ActorAdmin)
-		httputil.Error(w, http.StatusUnauthorized, "ADMIN_REFRESH_FAILED", "Admin session expired.")
+		if errors.Is(err, services.ErrRefreshReuse) || errors.Is(err, services.ErrRefreshInvalid) || errors.Is(err, services.ErrAdminDisabled) {
+			auth.ClearAuthCookies(w, h.cfg, auth.ActorAdmin)
+			httputil.Error(w, http.StatusUnauthorized, "ADMIN_REFRESH_FAILED", "Admin session expired.")
+			return
+		}
+		httputil.Error(w, http.StatusServiceUnavailable, "ADMIN_REFRESH_UNAVAILABLE", "Temporary error refreshing admin session. Please retry.")
 		return
 	}
 	auth.SetAuthCookies(w, h.cfg, auth.ActorAdmin, tokens.AccessToken, tokens.RefreshToken)
+	_, _ = auth.IssueCSRFCookie(w, h.cfg)
 	httputil.JSON(w, http.StatusOK, map[string]interface{}{
 		"admin":      admin,
 		"session_id": tokens.SessionID,

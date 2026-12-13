@@ -63,11 +63,26 @@ func Error(w http.ResponseWriter, status int, code, message string, details ...i
 func DecodeJSON(r *http.Request, dst interface{}) error {
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
-	return dec.Decode(dst)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var extra interface{}
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected trailing data after JSON payload")
+	}
+	return nil
 }
 
 func DecodeJSONLenient(r *http.Request, dst interface{}) error {
-	return json.NewDecoder(r.Body).Decode(dst)
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var extra interface{}
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected trailing data after JSON payload")
+	}
+	return nil
 }
 
 // WriteDecodeError writes an HTTP 413 for oversized payloads or 400 for malformed/empty JSON bodies.
@@ -118,11 +133,16 @@ func ClientIP(r *http.Request) string {
 	return ClientIPWithTrusted(r, configuredTrustedProxies)
 }
 
-// ClientIPWithTrusted extracts the client IP, honoring X-Forwarded-For / X-Real-IP
+// ClientIPWithTrusted extracts the client IP, honoring CF-Connecting-IP / X-Forwarded-For / X-Real-IP
 // only when the immediate peer (r.RemoteAddr) belongs to a configured trusted proxy CIDR.
 func ClientIPWithTrusted(r *http.Request, trustedProxies []*net.IPNet) string {
 	remoteIP := remoteHostIP(r.RemoteAddr)
 	if len(trustedProxies) > 0 && isTrustedIP(remoteIP, trustedProxies) {
+		if cfIP := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cfIP != "" {
+			if parsed := net.ParseIP(cfIP); parsed != nil && !isTrustedIP(parsed.String(), trustedProxies) {
+				return parsed.String()
+			}
+		}
 		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 			parts := strings.Split(xff, ",")
 			// Walk right-to-left to find the first untrusted IP (closest client IP not added by a trusted proxy).

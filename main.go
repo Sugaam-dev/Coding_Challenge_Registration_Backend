@@ -135,6 +135,31 @@ func main() {
 	}()
 
 	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				logger.Error("payment reconciliation worker panicked", "panic", r)
+			}
+		}()
+		ticker := time.NewTicker(20 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-bgCtx.Done():
+				return
+			case <-ticker.C:
+				recCtx, recCancel := context.WithTimeout(bgCtx, 25*time.Second)
+				if count, err := paySvc.ReconcilePendingOrders(recCtx); err != nil {
+					logger.Warn("payment reconciliation sweep failed", "error", err)
+				} else if count > 0 {
+					logger.Info("reconciled pending cashfree payments", "count", count)
+					analyticsSvc.InvalidateOverviewCache(recCtx)
+				}
+				recCancel()
+			}
+		}
+	}()
+
+	go func() {
 		logger.Info("starting PMRG backend server", "port", cfg.Port, "env", cfg.AppEnv)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			logger.Error("server error", "error", err)

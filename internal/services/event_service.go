@@ -63,28 +63,31 @@ func (s *EventService) GetPrimaryEvent(ctx context.Context) (*models.Event, erro
 		}
 	}
 	var e models.Event
+	var contactEmail, contactPhone *string
+	var socialLinks json.RawMessage
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, slug, name, organiser, tagline, description,
-		       is_registration_open, payment_approval_required, registration_capacity, registration_deadline,
-		       event_start_date, finale_date, finale_venue,
-		       solo_fee_inr, team2_fee_inr, team4_fee_inr, gst_rate_percent,
-		       registration_tiers_json, timeline_json,
-		       prize_pool_total_inr, prize_pool_confirmed,
-		       prizes_json, faqs_json, contact_email, contact_phone,
-		       social_links_json, announcement_banner, refund_policy,
-		       terms_version, privacy_version, updated_at
-		FROM events
-		ORDER BY created_at ASC
+		SELECT e.id, e.slug, e.name, e.organiser, e.tagline, e.description,
+		       e.is_registration_open, e.payment_approval_required, COALESCE(e.max_challenges_per_participant, 2),
+		       e.registration_capacity, e.registration_deadline,
+		       e.event_start_date, e.finale_date, e.finale_venue,
+		       e.gst_rate_percent,
+		       e.prize_pool_total_inr, e.prize_pool_confirmed,
+		       ec.contact_email, ec.contact_phone, COALESCE(ec.social_links_json, '{}'::jsonb),
+		       e.announcement_banner, e.refund_policy,
+		       e.terms_version, e.privacy_version, e.updated_at
+		FROM events e
+		LEFT JOIN event_contacts ec ON ec.event_id = e.id
+		ORDER BY e.created_at ASC
 		LIMIT 1
 	`).Scan(
 		&e.ID, &e.Slug, &e.Name, &e.Organiser, &e.Tagline, &e.Description,
-		&e.IsRegistrationOpen, &e.PaymentApprovalRequired, &e.RegistrationCapacity, &e.RegistrationDeadline,
+		&e.IsRegistrationOpen, &e.PaymentApprovalRequired, &e.MaxChallengesPerParticipant,
+		&e.RegistrationCapacity, &e.RegistrationDeadline,
 		&e.EventStartDate, &e.FinaleDate, &e.FinaleVenue,
-		&e.SoloFeeINR, &e.Team2FeeINR, &e.Team4FeeINR, &e.GSTRatePercent,
-		&e.RegistrationTiers, &e.Timeline,
+		&e.GSTRatePercent,
 		&e.PrizePoolTotalINR, &e.PrizePoolConfirmed,
-		&e.Prizes, &e.FAQs, &e.ContactEmail, &e.ContactPhone,
-		&e.SocialLinks, &e.AnnouncementBanner, &e.RefundPolicy,
+		&contactEmail, &contactPhone, &socialLinks,
+		&e.AnnouncementBanner, &e.RefundPolicy,
 		&e.TermsVersion, &e.PrivacyVersion, &e.UpdatedAt,
 	)
 	if err != nil {
@@ -93,6 +96,106 @@ func (s *EventService) GetPrimaryEvent(ctx context.Context) (*models.Event, erro
 		}
 		return nil, err
 	}
+	e.ContactEmail = contactEmail
+	e.ContactPhone = contactPhone
+	if len(socialLinks) == 0 {
+		socialLinks = json.RawMessage("{}")
+	}
+	e.SocialLinks = socialLinks
+
+	// Assemble normalized collections into the Event API response + compute legacy fee fields from active tiers.
+	if tierItems, err := s.ListTiers(ctx, e.ID); err == nil {
+		tiers := make([]models.RegistrationTier, 0, len(tierItems))
+		for _, it := range tierItems {
+			t := models.RegistrationTier{
+				Code:                it.Code,
+				Label:               it.Label,
+				TeamSize:            it.TeamSize,
+				BaseFeeINR:          it.InitialBaseFeeINR + it.SelectionBaseFeeINR,
+				GSTAmountINR:        it.InitialGSTINR + it.SelectionGSTINR,
+				FeeINR:              it.FeeINR,
+				InitialBaseFeeINR:   it.InitialBaseFeeINR,
+				InitialGSTINR:       it.InitialGSTINR,
+				InitialFeeINR:       it.InitialFeeINR,
+				SelectionBaseFeeINR: it.SelectionBaseFeeINR,
+				SelectionGSTINR:     it.SelectionGSTINR,
+				SelectionFeeINR:     it.SelectionFeeINR,
+				Description:         it.Description,
+				IsActive:            it.IsActive,
+				SortOrder:           it.SortOrder,
+			}
+			tiers = append(tiers, t)
+			switch t.Code {
+			case "solo":
+				e.SoloFeeINR = t.FeeINR
+			case "team_2":
+				e.Team2FeeINR = t.FeeINR
+			case "team_4":
+				e.Team4FeeINR = t.FeeINR
+			}
+		}
+		if b, mErr := json.Marshal(tiers); mErr == nil {
+			e.RegistrationTiers = json.RawMessage(b)
+		}
+	}
+	if len(e.RegistrationTiers) == 0 {
+		e.RegistrationTiers = json.RawMessage("[]")
+	}
+
+	if tlItems, err := s.ListTimelineStages(ctx, e.ID); err == nil {
+		stages := make([]models.TimelineStage, 0, len(tlItems))
+		for _, it := range tlItems {
+			stages = append(stages, models.TimelineStage{
+				Stage:       it.Stage,
+				Title:       it.Title,
+				Window:      it.Window,
+				Description: it.Description,
+				DeadlineAt:  it.DeadlineAt,
+			})
+		}
+		if b, mErr := json.Marshal(stages); mErr == nil {
+			e.Timeline = json.RawMessage(b)
+		}
+	}
+	if len(e.Timeline) == 0 {
+		e.Timeline = json.RawMessage("[]")
+	}
+
+	if prItems, err := s.ListPrizes(ctx, e.ID); err == nil {
+		prizes := make([]models.EventPrize, 0, len(prItems))
+		for _, it := range prItems {
+			prizes = append(prizes, models.EventPrize{
+				Rank:      it.Rank,
+				Title:     it.Title,
+				AmountINR: it.AmountINR,
+				Status:    it.Status,
+			})
+		}
+		if b, mErr := json.Marshal(prizes); mErr == nil {
+			e.Prizes = json.RawMessage(b)
+		}
+	}
+	if len(e.Prizes) == 0 {
+		e.Prizes = json.RawMessage("[]")
+	}
+
+	if faqItems, err := s.ListFAQs(ctx, e.ID); err == nil {
+		type faqWire struct {
+			Q string `json:"q"`
+			A string `json:"a"`
+		}
+		faqs := make([]faqWire, 0, len(faqItems))
+		for _, it := range faqItems {
+			faqs = append(faqs, faqWire{Q: it.Question, A: it.Answer})
+		}
+		if b, mErr := json.Marshal(faqs); mErr == nil {
+			e.FAQs = json.RawMessage(b)
+		}
+	}
+	if len(e.FAQs) == 0 {
+		e.FAQs = json.RawMessage("[]")
+	}
+
 	if s.cache != nil {
 		if b, mErr := json.Marshal(e); mErr == nil {
 			_ = s.cache.Set(ctx, cacheKeyPrimaryEvent, string(b), 2*time.Minute)
@@ -269,12 +372,13 @@ func (s *EventService) GetChallengeBySlug(ctx context.Context, slug string) (*mo
 }
 
 type UpdateEventConfigInput struct {
-	Name                    *string          `json:"name"`
-	Tagline                 *string          `json:"tagline"`
-	Description             *string          `json:"description"`
-	IsRegistrationOpen      *bool            `json:"is_registration_open"`
-	PaymentApprovalRequired *bool            `json:"payment_approval_required"`
-	RegistrationCapacity    *int             `json:"registration_capacity"`
+	Name                        *string          `json:"name"`
+	Tagline                     *string          `json:"tagline"`
+	Description                 *string          `json:"description"`
+	IsRegistrationOpen          *bool            `json:"is_registration_open"`
+	PaymentApprovalRequired     *bool            `json:"payment_approval_required"`
+	MaxChallengesPerParticipant *int             `json:"max_challenges_per_participant"`
+	RegistrationCapacity        *int             `json:"registration_capacity"`
 	RegistrationDeadline *string          `json:"registration_deadline"`
 	EventStartDate       *string          `json:"event_start_date"`
 	FinaleDate           *string          `json:"finale_date"`
@@ -377,6 +481,9 @@ func (s *EventService) UpdateEventConfig(ctx context.Context, eventID uuid.UUID,
 	if in.RegistrationCapacity != nil && *in.RegistrationCapacity <= 0 {
 		return nil, errors.New("registration_capacity must be greater than 0")
 	}
+	if in.MaxChallengesPerParticipant != nil && (*in.MaxChallengesPerParticipant < 1 || *in.MaxChallengesPerParticipant > 20) {
+		return nil, errors.New("max_challenges_per_participant must be between 1 and 20")
+	}
 	if in.SocialLinks != nil {
 		var links map[string]string
 		if json.Unmarshal(*in.SocialLinks, &links) == nil {
@@ -395,77 +502,146 @@ func (s *EventService) UpdateEventConfig(ctx context.Context, eventID uuid.UUID,
 		_ = s.pool.QueryRow(ctx, "SELECT gst_rate_percent FROM events WHERE id = $1", eventID).Scan(&effectiveGST)
 	}
 
-	// Keep legacy fee columns synchronized if dynamic registration_tiers are provided.
-	if in.RegistrationTiers != nil {
-		var tiers []models.RegistrationTier
-		if err := json.Unmarshal(*in.RegistrationTiers, &tiers); err != nil {
-			return nil, errors.New("invalid registration_tiers payload")
-		}
-		for i, t := range tiers {
-			if strings.TrimSpace(t.Code) == "" || strings.TrimSpace(t.Label) == "" {
-				return nil, errors.New("each registration tier requires code and label")
-			}
-			if t.TeamSize < 1 || t.TeamSize > 20 {
-				return nil, errors.New("tier team_size must be between 1 and 20")
-			}
-			if t.InitialBaseFeeINR < 0 || t.SelectionBaseFeeINR < 0 || t.InitialFeeINR < 0 || t.SelectionFeeINR < 0 || t.FeeINR < 0 {
-				return nil, errors.New("tier fees cannot be negative")
-			}
-			NormalizeTierWithGST(&tiers[i], effectiveGST)
-			fee := tiers[i].FeeINR
-			switch t.Code {
-			case "solo":
-				in.SoloFeeINR = &fee
-			case "team_2":
-				in.Team2FeeINR = &fee
-			case "team_4":
-				in.Team4FeeINR = &fee
-			}
-		}
-		if normalized, mErr := json.Marshal(tiers); mErr == nil {
-			raw := json.RawMessage(normalized)
-			in.RegistrationTiers = &raw
-		}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
 	}
+	defer tx.Rollback(ctx)
 
-	_, err := s.pool.Exec(ctx, `
+	_, err = tx.Exec(ctx, `
 		UPDATE events SET
 			name = COALESCE($2, name),
 			tagline = COALESCE($3, tagline),
 			description = COALESCE($4, description),
 			is_registration_open = COALESCE($5, is_registration_open),
-			payment_approval_required = COALESCE($27, payment_approval_required),
-			gst_rate_percent = COALESCE($28, gst_rate_percent),
+			payment_approval_required = COALESCE($17, payment_approval_required),
+			gst_rate_percent = COALESCE($18, gst_rate_percent),
+			max_challenges_per_participant = COALESCE($19, max_challenges_per_participant),
 			registration_capacity = COALESCE($6, registration_capacity),
 			registration_deadline = CASE WHEN $7::text IS NULL THEN registration_deadline WHEN $7::text = '' THEN NULL ELSE $7::timestamptz END,
 			event_start_date = CASE WHEN $8::text IS NULL THEN event_start_date WHEN $8::text = '' THEN NULL ELSE $8::timestamptz END,
 			finale_date = CASE WHEN $9::text IS NULL THEN finale_date WHEN $9::text = '' THEN NULL ELSE $9::timestamptz END,
 			finale_venue = COALESCE($10, finale_venue),
-			solo_fee_inr = COALESCE($11, solo_fee_inr),
-			team2_fee_inr = COALESCE($12, team2_fee_inr),
-			team4_fee_inr = COALESCE($13, team4_fee_inr),
-			registration_tiers_json = COALESCE($14, registration_tiers_json),
-			timeline_json = COALESCE($15, timeline_json),
-			prize_pool_total_inr = COALESCE($16, prize_pool_total_inr),
-			prize_pool_confirmed = COALESCE($17, prize_pool_confirmed),
-			prizes_json = COALESCE($18, prizes_json),
-			faqs_json = COALESCE($19, faqs_json),
-			contact_email = COALESCE($20, contact_email),
-			contact_phone = COALESCE($21, contact_phone),
-			social_links_json = COALESCE($22, social_links_json),
-			announcement_banner = COALESCE($23, announcement_banner),
-			refund_policy = COALESCE($24, refund_policy),
-			terms_version = COALESCE($25, terms_version),
-			privacy_version = COALESCE($26, privacy_version),
+			prize_pool_total_inr = COALESCE($11, prize_pool_total_inr),
+			prize_pool_confirmed = COALESCE($12, prize_pool_confirmed),
+			announcement_banner = COALESCE($13, announcement_banner),
+			refund_policy = COALESCE($14, refund_policy),
+			terms_version = COALESCE($15, terms_version),
+			privacy_version = COALESCE($16, privacy_version),
 			updated_at = NOW()
 		WHERE id = $1
 	`, eventID, in.Name, in.Tagline, in.Description, in.IsRegistrationOpen, in.RegistrationCapacity,
 		in.RegistrationDeadline, in.EventStartDate, in.FinaleDate, in.FinaleVenue,
-		in.SoloFeeINR, in.Team2FeeINR, in.Team4FeeINR, in.RegistrationTiers, in.Timeline,
 		in.PrizePoolTotalINR, in.PrizePoolConfirmed,
-		in.Prizes, in.FAQs, in.ContactEmail, in.ContactPhone, in.SocialLinks,
-		in.AnnouncementBanner, in.RefundPolicy, in.TermsVersion, in.PrivacyVersion, in.PaymentApprovalRequired, in.GSTRatePercent)
+		in.AnnouncementBanner, in.RefundPolicy, in.TermsVersion, in.PrivacyVersion,
+		in.PaymentApprovalRequired, in.GSTRatePercent, in.MaxChallengesPerParticipant)
 	if err != nil {
+		return nil, err
+	}
+
+	if in.ContactEmail != nil || in.ContactPhone != nil || in.SocialLinks != nil {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO event_contacts (event_id, contact_email, contact_phone, social_links_json)
+			VALUES ($1, $2, $3, COALESCE($4::jsonb, '{}'::jsonb))
+			ON CONFLICT (event_id) DO UPDATE SET
+				contact_email = COALESCE(EXCLUDED.contact_email, event_contacts.contact_email),
+				contact_phone = COALESCE(EXCLUDED.contact_phone, event_contacts.contact_phone),
+				social_links_json = CASE WHEN $4::text IS NULL THEN event_contacts.social_links_json ELSE EXCLUDED.social_links_json END,
+				updated_at = NOW()
+		`, eventID, in.ContactEmail, in.ContactPhone, in.SocialLinks); err != nil {
+			return nil, err
+		}
+	}
+
+	// Keep normalized child collections synced if legacy bulk arrays were supplied to UpdateEventConfig.
+	if in.RegistrationTiers != nil {
+		var tiers []models.RegistrationTier
+		if err := json.Unmarshal(*in.RegistrationTiers, &tiers); err != nil {
+			return nil, errors.New("invalid registration_tiers payload")
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM event_registration_tiers WHERE event_id = $1`, eventID); err != nil {
+			return nil, err
+		}
+		for i, t := range tiers {
+			NormalizeTierWithGST(&t, effectiveGST)
+			sortOrder := t.SortOrder
+			if sortOrder == 0 && i > 0 {
+				sortOrder = i
+			}
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO event_registration_tiers (
+					event_id, code, label, team_size, initial_base_fee_inr, selection_base_fee_inr, description, is_active, sort_order
+				) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+			`, eventID, strings.ToLower(strings.TrimSpace(t.Code)), strings.TrimSpace(t.Label), t.TeamSize,
+				t.InitialBaseFeeINR, t.SelectionBaseFeeINR, strings.TrimSpace(t.Description), t.IsActive, sortOrder); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if in.Timeline != nil {
+		var timeline []models.TimelineStage
+		if err := json.Unmarshal(*in.Timeline, &timeline); err != nil {
+			return nil, errors.New("invalid timeline payload")
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM event_timeline_stages WHERE event_id = $1`, eventID); err != nil {
+			return nil, err
+		}
+		for i, st := range timeline {
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO event_timeline_stages (event_id, stage, title, window_label, description, deadline_at, sort_order)
+				VALUES ($1, $2, $3, $4, $5, $6, $7)
+			`, eventID, strings.TrimSpace(st.Stage), strings.TrimSpace(st.Title), strings.TrimSpace(st.Window), strings.TrimSpace(st.Description), strings.TrimSpace(st.DeadlineAt), i); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if in.Prizes != nil {
+		var prizes []models.EventPrize
+		if err := json.Unmarshal(*in.Prizes, &prizes); err != nil {
+			return nil, errors.New("invalid prizes payload")
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM event_prizes WHERE event_id = $1`, eventID); err != nil {
+			return nil, err
+		}
+		for i, p := range prizes {
+			rank := p.Rank
+			if rank <= 0 {
+				rank = i + 1
+			}
+			st := strings.TrimSpace(p.Status)
+			if st == "" {
+				st = "proposed"
+			}
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO event_prizes (event_id, rank, title, amount_inr, status, sort_order)
+				VALUES ($1, $2, $3, $4, $5, $6)
+			`, eventID, rank, strings.TrimSpace(p.Title), p.AmountINR, st, i); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if in.FAQs != nil {
+		var faqs []struct {
+			Q string `json:"q"`
+			A string `json:"a"`
+		}
+		if err := json.Unmarshal(*in.FAQs, &faqs); err != nil {
+			return nil, errors.New("invalid faqs payload")
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM event_faqs WHERE event_id = $1`, eventID); err != nil {
+			return nil, err
+		}
+		for i, f := range faqs {
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO event_faqs (event_id, question, answer, sort_order)
+				VALUES ($1, $2, $3, $4)
+			`, eventID, strings.TrimSpace(f.Q), strings.TrimSpace(f.A), i); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
 	s.invalidateEventCache(ctx, eventID)
@@ -490,7 +666,6 @@ func (s *EventService) UpdateEventTiers(ctx context.Context, eventID uuid.UUID, 
 	}
 
 	seen := make(map[string]struct{}, len(tiers))
-	var soloFee, team2Fee, team4Fee *int
 	for i := range tiers {
 		tiers[i].Code = strings.ToLower(strings.TrimSpace(tiers[i].Code))
 		tiers[i].Label = strings.TrimSpace(tiers[i].Label)
@@ -508,31 +683,39 @@ func (s *EventService) UpdateEventTiers(ctx context.Context, eventID uuid.UUID, 
 			return nil, errors.New("tier fees cannot be negative")
 		}
 		NormalizeTierWithGST(&tiers[i], effectiveGST)
-		fee := tiers[i].FeeINR
-		switch tiers[i].Code {
-		case "solo":
-			soloFee = &fee
-		case "team_2":
-			team2Fee = &fee
-		case "team_4":
-			team4Fee = &fee
-		}
 	}
-	raw, err := json.Marshal(tiers)
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
-	_, err = s.pool.Exec(ctx, `
+	defer tx.Rollback(ctx)
+
+	_, err = tx.Exec(ctx, `
 		UPDATE events SET
-			gst_rate_percent = COALESCE($6, gst_rate_percent),
-			registration_tiers_json = $2,
-			solo_fee_inr = COALESCE($3, solo_fee_inr),
-			team2_fee_inr = COALESCE($4, team2_fee_inr),
-			team4_fee_inr = COALESCE($5, team4_fee_inr),
+			gst_rate_percent = COALESCE($2, gst_rate_percent),
 			updated_at = NOW()
 		WHERE id = $1
-	`, eventID, string(raw), soloFee, team2Fee, team4Fee, explicitGST)
+	`, eventID, explicitGST)
 	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM event_registration_tiers WHERE event_id = $1`, eventID); err != nil {
+		return nil, err
+	}
+	for i, t := range tiers {
+		sortOrder := t.SortOrder
+		if sortOrder == 0 && i > 0 {
+			sortOrder = i
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO event_registration_tiers (
+				event_id, code, label, team_size, initial_base_fee_inr, selection_base_fee_inr, description, is_active, sort_order
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		`, eventID, t.Code, t.Label, t.TeamSize, t.InitialBaseFeeINR, t.SelectionBaseFeeINR, strings.TrimSpace(t.Description), t.IsActive, sortOrder); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
 	s.invalidateEventCache(ctx, eventID)
@@ -550,6 +733,9 @@ func (s *EventService) UpdateEventPrizes(ctx context.Context, eventID uuid.UUID,
 		if prizes[i].AmountINR < 0 {
 			return nil, errors.New("prize amount cannot be negative")
 		}
+		if strings.TrimSpace(prizes[i].Status) == "" {
+			prizes[i].Status = "proposed"
+		}
 		sum += prizes[i].AmountINR
 	}
 	if totalINR != nil && *totalINR < 0 {
@@ -558,19 +744,38 @@ func (s *EventService) UpdateEventPrizes(ctx context.Context, eventID uuid.UUID,
 	if totalINR == nil && len(prizes) > 0 {
 		totalINR = &sum
 	}
-	raw, err := json.Marshal(prizes)
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
-	_, err = s.pool.Exec(ctx, `
+	defer tx.Rollback(ctx)
+
+	_, err = tx.Exec(ctx, `
 		UPDATE events SET
-			prizes_json = $2,
-			prize_pool_total_inr = COALESCE($3, prize_pool_total_inr),
-			prize_pool_confirmed = COALESCE($4, prize_pool_confirmed),
+			prize_pool_total_inr = COALESCE($2, prize_pool_total_inr),
+			prize_pool_confirmed = COALESCE($3, prize_pool_confirmed),
 			updated_at = NOW()
 		WHERE id = $1
-	`, eventID, string(raw), totalINR, confirmed)
+	`, eventID, totalINR, confirmed)
 	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM event_prizes WHERE event_id = $1`, eventID); err != nil {
+		return nil, err
+	}
+	for i, p := range prizes {
+		rank := p.Rank
+		if rank <= 0 {
+			rank = i + 1
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO event_prizes (event_id, rank, title, amount_inr, status, sort_order)
+			VALUES ($1, $2, $3, $4, $5, $6)
+		`, eventID, rank, p.Title, p.AmountINR, p.Status, i); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
 	s.invalidateEventCache(ctx, eventID)
@@ -586,17 +791,30 @@ func (s *EventService) UpdateEventTimeline(ctx context.Context, eventID uuid.UUI
 			return nil, errors.New("each timeline stage requires stage and title")
 		}
 	}
-	raw, err := json.Marshal(timeline)
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
-	_, err = s.pool.Exec(ctx, `
-		UPDATE events SET
-			timeline_json = $2,
-			updated_at = NOW()
-		WHERE id = $1
-	`, eventID, string(raw))
+	defer tx.Rollback(ctx)
+
+	_, err = tx.Exec(ctx, `
+		UPDATE events SET updated_at = NOW() WHERE id = $1
+	`, eventID)
 	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM event_timeline_stages WHERE event_id = $1`, eventID); err != nil {
+		return nil, err
+	}
+	for i, st := range timeline {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO event_timeline_stages (event_id, stage, title, window_label, description, deadline_at, sort_order)
+			VALUES ($1, $2, $3, $4, $5, $6, $7)
+		`, eventID, st.Stage, st.Title, strings.TrimSpace(st.Window), strings.TrimSpace(st.Description), strings.TrimSpace(st.DeadlineAt), i); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
 	s.invalidateEventCache(ctx, eventID)
@@ -1017,4 +1235,39 @@ func (s *EventService) ListNotificationsAdmin(ctx context.Context, limit int) ([
 		out = append(out, n)
 	}
 	return out, nil
+}
+
+type CustomInstitution struct {
+	Name       string `json:"name"`
+	City       string `json:"city,omitempty"`
+	State      string `json:"state,omitempty"`
+	UsageCount int    `json:"usage_count"`
+}
+
+func (s *EventService) ListCustomInstitutions(ctx context.Context, q, state string, limit int) ([]CustomInstitution, error) {
+	if limit < 1 || limit > 100 {
+		limit = 50
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT name, COALESCE(city, ''), COALESCE(state, ''), usage_count
+		FROM custom_institutions
+		WHERE is_approved = TRUE
+		  AND ($1 = '' OR normalized_name LIKE '%' || LOWER($1) || '%')
+		  AND ($2 = '' OR LOWER(state) = LOWER($2))
+		ORDER BY usage_count DESC, name ASC
+		LIMIT $3
+	`, strings.TrimSpace(q), strings.TrimSpace(state), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]CustomInstitution, 0)
+	for rows.Next() {
+		var c CustomInstitution
+		if rows.Scan(&c.Name, &c.City, &c.State, &c.UsageCount) == nil {
+			out = append(out, c)
+		}
+	}
+	return out, rows.Err()
 }

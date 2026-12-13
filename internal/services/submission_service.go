@@ -2,7 +2,6 @@ package services
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -97,27 +96,34 @@ func (s *SubmissionService) UpsertParticipantSubmission(ctx context.Context, reg
 		return nil, err
 	}
 
-	// Enforce optional Round 1 / Round 2 cutoff if configured in events.timeline_json.
-	var timelineRaw []byte
-	if tErr := s.pool.QueryRow(ctx, `SELECT timeline_json FROM events WHERE id = $1`, eventID).Scan(&timelineRaw); tErr == nil && len(timelineRaw) > 0 {
-		var stages []models.TimelineStage
-		if json.Unmarshal(timelineRaw, &stages) == nil {
-			targetKey := fmt.Sprintf("round %d", in.RoundNumber)
-			targetAlt := fmt.Sprintf("round_%d", in.RoundNumber)
-			for _, st := range stages {
-				if strings.TrimSpace(st.DeadlineAt) == "" {
-					continue
-				}
-				combined := strings.ToLower(st.Stage + " " + st.Title)
-				if strings.Contains(combined, targetKey) || strings.Contains(combined, targetAlt) {
-					if dl, pErr := time.Parse(time.RFC3339, strings.TrimSpace(st.DeadlineAt)); pErr == nil {
-						if time.Now().UTC().After(dl) {
-							return nil, fmt.Errorf("Round %d submission deadline (%s) has passed", in.RoundNumber, dl.Format("02 Jan 2006 15:04 UTC"))
-						}
+	// Enforce optional Round 1 / Round 2 cutoff if configured in normalized event_timeline_stages.
+	tlRows, tlErr := s.pool.Query(ctx, `
+		SELECT stage, title, deadline_at
+		FROM event_timeline_stages
+		WHERE event_id = $1 AND deadline_at <> ''
+	`, eventID)
+	if tlErr == nil {
+		targetKey := fmt.Sprintf("round %d", in.RoundNumber)
+		targetAlt := fmt.Sprintf("round_%d", in.RoundNumber)
+		var deadlineErr error
+		for tlRows.Next() {
+			var stStage, stTitle, stDeadline string
+			if tlRows.Scan(&stStage, &stTitle, &stDeadline) != nil {
+				continue
+			}
+			combined := strings.ToLower(stStage + " " + stTitle)
+			if strings.Contains(combined, targetKey) || strings.Contains(combined, targetAlt) {
+				if dl, pErr := time.Parse(time.RFC3339, strings.TrimSpace(stDeadline)); pErr == nil {
+					if time.Now().UTC().After(dl) {
+						deadlineErr = fmt.Errorf("Round %d submission deadline (%s) has passed", in.RoundNumber, dl.Format("02 Jan 2006 15:04 UTC"))
+						break
 					}
-					break
 				}
 			}
+		}
+		tlRows.Close()
+		if deadlineErr != nil {
+			return nil, deadlineErr
 		}
 	}
 

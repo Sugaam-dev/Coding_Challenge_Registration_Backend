@@ -3,6 +3,7 @@ package config
 import (
 	"bufio"
 	"fmt"
+	"log/slog"
 	"net"
 	"os"
 	"strconv"
@@ -57,6 +58,7 @@ type Config struct {
 	DBMaxIdleConns     int32
 	DBConnMaxLifetime  time.Duration
 	RedisURL           string
+	BackendPublicURL   string
 	FrontendURL        string
 	AllowedOrigins     []string
 	TrustedProxies     []*net.IPNet
@@ -105,6 +107,36 @@ type Config struct {
 	InvoiceSACCode        string
 }
 
+func redactIfSet(v string) string {
+	if strings.TrimSpace(v) == "" {
+		return ""
+	}
+	return "[REDACTED]"
+}
+
+// LogValue implements slog.LogValuer so secrets cannot be accidentally printed in structured logs.
+func (c Config) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("app_env", c.AppEnv),
+		slog.String("port", c.Port),
+		slog.String("database_url", redactIfSet(c.DatabaseURL)),
+		slog.String("redis_url", redactIfSet(c.RedisURL)),
+		slog.String("frontend_url", c.FrontendURL),
+		slog.String("backend_public_url", c.BackendPublicURL),
+		slog.String("jwt_access_secret", redactIfSet(c.JWTAccessSecret)),
+		slog.String("csrf_secret", redactIfSet(c.CSRFSecret)),
+		slog.String("payment_provider", c.PaymentProvider),
+		slog.String("cashfree_env", c.CashfreeEnv),
+		slog.String("cashfree_secret_key", redactIfSet(c.CashfreeSecretKey)),
+		slog.String("cashfree_webhook_secret", redactIfSet(c.CashfreeWebhookSecret)),
+		slog.String("email_provider", c.EmailProvider),
+		slog.String("smtp_password", redactIfSet(c.SMTPPassword)),
+		slog.String("azure_client_secret", redactIfSet(c.AzureClientSecret)),
+		slog.String("bootstrap_admin_password", redactIfSet(c.BootstrapAdminPassword)),
+		slog.Int("bootstrap_admins_count", len(c.BootstrapAdmins)),
+	)
+}
+
 func Load() (*Config, error) {
 	loadDotEnv(".env")
 	loadDotEnv("backend/.env")
@@ -151,6 +183,7 @@ func Load() (*Config, error) {
 		DBMaxIdleConns:         int32(reqInt("DB_MAX_IDLE_CONNS")),
 		DBConnMaxLifetime:      time.Duration(reqInt("DB_CONN_MAX_LIFETIME_MINUTES")) * time.Minute,
 		RedisURL:               strings.TrimSpace(os.Getenv("REDIS_URL")),
+		BackendPublicURL:       strings.TrimRight(strings.TrimSpace(os.Getenv("BACKEND_PUBLIC_URL")), "/"),
 		FrontendURL:            reqStr("FRONTEND_URL"),
 		AllowedOrigins:         splitCSV(reqStr("ALLOWED_ORIGINS")),
 		TrustedProxies:         parseCIDRs(splitCSV(strings.TrimSpace(os.Getenv("TRUSTED_PROXIES")))),
@@ -197,6 +230,12 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("missing or invalid required environment variables: %s", strings.Join(missing, ", "))
 	}
 
+	if cfg.PaymentProvider == "cashfree" {
+		if cfg.CashfreeAppID == "" || cfg.CashfreeSecretKey == "" {
+			return nil, fmt.Errorf("configuration error: PAYMENT_PROVIDER=cashfree requires CASHFREE_APP_ID and CASHFREE_SECRET_KEY")
+		}
+	}
+
 	if cfg.EmailProvider == "azure" {
 		if cfg.AzureTenantID == "" || cfg.AzureClientID == "" || cfg.AzureClientSecret == "" || cfg.MailSender == "" {
 			return nil, fmt.Errorf("configuration error: EMAIL_PROVIDER=azure requires AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET, and MAIL_SENDER")
@@ -216,6 +255,21 @@ func Load() (*Config, error) {
 	if isProd {
 		if cfg.EnableDummyPaymentSim {
 			return nil, fmt.Errorf("security violation: dummy payment simulation cannot be enabled in production")
+		}
+		if cfg.PaymentProvider != "cashfree" {
+			return nil, fmt.Errorf("configuration error: production requires PAYMENT_PROVIDER=cashfree (got %q)", cfg.PaymentProvider)
+		}
+		if cfg.CashfreeAppID == "" || cfg.CashfreeSecretKey == "" || cfg.CashfreeWebhookSecret == "" {
+			return nil, fmt.Errorf("configuration error: production Cashfree requires CASHFREE_APP_ID, CASHFREE_SECRET_KEY, and CASHFREE_WEBHOOK_SECRET")
+		}
+		if cfg.CashfreeEnv != "production" && cfg.CashfreeEnv != "prod" {
+			return nil, fmt.Errorf("security violation: production requires CASHFREE_ENV=production (got %q)", cfg.CashfreeEnv)
+		}
+		if !strings.HasPrefix(strings.ToLower(cfg.FrontendURL), "https://") {
+			return nil, fmt.Errorf("security violation: production FRONTEND_URL must use https://")
+		}
+		if cfg.BackendPublicURL != "" && !strings.HasPrefix(strings.ToLower(cfg.BackendPublicURL), "https://") {
+			return nil, fmt.Errorf("security violation: production BACKEND_PUBLIC_URL must use https://")
 		}
 		if len(cfg.JWTAccessSecret) < 32 || strings.Contains(cfg.JWTAccessSecret, "dev-only") || strings.Contains(cfg.JWTAccessSecret, "replace-with") {
 			return nil, fmt.Errorf("security violation: strong JWT_ACCESS_SECRET is required in production")

@@ -59,7 +59,7 @@ func (h *RegistrationHandler) GetDraft(w http.ResponseWriter, r *http.Request) {
 		httputil.Error(w, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required.")
 		return
 	}
-	draft, err := h.regSvc.GetActiveDraft(r.Context(), claims.Email)
+	draft, err := h.regSvc.GetActiveDraft(r.Context(), claims.Email, r.URL.Query().Get("challenge_slug"))
 	if err != nil {
 		if errors.Is(err, services.ErrDraftNotFound) {
 			httputil.JSON(w, http.StatusOK, map[string]interface{}{"draft": nil})
@@ -69,6 +69,38 @@ func (h *RegistrationHandler) GetDraft(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httputil.JSON(w, http.StatusOK, map[string]interface{}{"draft": draft})
+}
+
+type checkParticipantsReq struct {
+	ChallengeSlug string   `json:"challenge_slug,omitempty"`
+	Emails        []string `json:"emails"`
+}
+
+func (h *RegistrationHandler) CheckParticipants(w http.ResponseWriter, r *http.Request) {
+	claims, ok := middleware.GetClaims(r.Context())
+	if !ok {
+		httputil.Error(w, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required.")
+		return
+	}
+	var req checkParticipantsReq
+	if err := httputil.DecodeJSON(r, &req); err != nil {
+		httputil.WriteDecodeError(w, err, "Invalid participant check payload.")
+		return
+	}
+	if len(req.Emails) > 10 {
+		httputil.Error(w, http.StatusBadRequest, "TOO_MANY_EMAILS", "Too many emails provided.")
+		return
+	}
+	conflicts, err := h.regSvc.CheckParticipantConflicts(r.Context(), claims.Email, req.ChallengeSlug, req.Emails)
+	if err != nil {
+		if errors.Is(err, services.ErrChallengeNotFound) {
+			httputil.Error(w, http.StatusBadRequest, "INVALID_CHALLENGE", "Selected challenge does not exist.")
+			return
+		}
+		httputil.Error(w, http.StatusInternalServerError, "CHECK_ERROR", "Unable to verify participant eligibility.")
+		return
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"conflicts": conflicts})
 }
 
 func (h *RegistrationHandler) SubmitRegistration(w http.ResponseWriter, r *http.Request) {
@@ -190,6 +222,7 @@ func (h *RegistrationHandler) DownloadConfirmationPDF(w http.ResponseWriter, r *
 		return
 	}
 
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/pdf")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="PMRG-Invoice-%s.pdf"`, reg.RegistrationCode))
 	w.WriteHeader(http.StatusOK)

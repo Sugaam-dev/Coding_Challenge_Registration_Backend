@@ -244,10 +244,11 @@ func TestFullEndToEndPostgreSQLFlows(t *testing.T) {
 		"registration_type": "team_2",
 		"challenge_slug":    "medicine",
 		"team_info": map[string]interface{}{
-			"team_name":         "MedSync Squad",
-			"primary_languages": []string{"Go", "TypeScript"},
-			"technical_skills":  []string{"Concurrency", "PostgreSQL"},
-			"tech_stack":        []string{"Next.js", "Go"},
+			"team_name":           "MedSync Squad",
+			"primary_languages":   []string{"Go", "TypeScript"},
+			"technical_skills":    []string{"Concurrency", "PostgreSQL"},
+			"tech_stack":          []string{"Next.js", "Go"},
+			"technical_interests": "Concurrency-safe dual-dispensary medicine reservation engine with audit logging.",
 		},
 		"participants": []map[string]interface{}{
 			{
@@ -302,7 +303,7 @@ func TestFullEndToEndPostgreSQLFlows(t *testing.T) {
 	}
 	_ = json.NewDecoder(regResp.Body).Decode(&regRes)
 	regResp.Body.Close()
-	if regResp.StatusCode != 201 || regRes.Data.Registration.TotalAmount != 1499 || regRes.Data.Registration.Status != "UNDER_REVIEW" {
+	if regResp.StatusCode != 201 || regRes.Data.Registration.TotalAmount != 1769 || regRes.Data.Registration.Status != "UNDER_REVIEW" {
 		t.Fatalf("unexpected registration result status=%d body=%+v", regResp.StatusCode, regRes)
 	}
 	regID := regRes.Data.Registration.ID
@@ -338,7 +339,13 @@ func TestFullEndToEndPostgreSQLFlows(t *testing.T) {
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Origin", "http://localhost:3000")
 		if method != "GET" {
-			req.Header.Set("X-CSRF-Token", sCsrfBody.Data.CSRFToken)
+			latestCSRF := sCsrfBody.Data.CSRFToken
+			for _, ck := range superJar.Cookies(sCsrf.Request.URL) {
+				if ck.Name == auth.CookieCSRF && ck.Value != "" {
+					latestCSRF = ck.Value
+				}
+			}
+			req.Header.Set("X-CSRF-Token", latestCSRF)
 		}
 		resp, err := superClient.Do(req)
 		if err != nil {
@@ -466,11 +473,251 @@ func TestFullEndToEndPostgreSQLFlows(t *testing.T) {
 		t.Fatalf("expected 403 for analyst on /admin/payments, got %d", payDenied.StatusCode)
 	}
 
-	// Super Admin can export CSV
+	// Super Admin can export CSV (including declarations, leader phone, profiles & financials)
 	csvResp := doSuperReq("GET", "/api/v1/admin/registrations/export", nil)
 	csvBytes, _ := io.ReadAll(csvResp.Body)
 	csvResp.Body.Close()
-	if csvResp.StatusCode != 200 || !strings.Contains(string(csvBytes), "PMRG-CFS-") {
+	csvText := string(csvBytes)
+	if csvResp.StatusCode != 200 || !strings.Contains(csvText, "PMRG-CFS-") {
 		t.Fatalf("expected CSV export with registration code, got status=%d", csvResp.StatusCode)
+	}
+	for _, expectedHeader := range []string{
+		"Leader Phone", "Team Members Details", "Initial Solution Approach",
+		"Fee Commitment Accepted", "Consent Accurate", "Consent Rules",
+		"Consent Terms", "Consent Privacy", "Consent Version", "Consent Accepted At (UTC)",
+	} {
+		if !strings.Contains(csvText, expectedHeader) {
+			t.Fatalf("expected CSV export header %q to be present", expectedHeader)
+		}
+	}
+
+	// 12. Per-challenge uniqueness + multi-challenge participation:
+	// (a) Check-participants warns leader@test.in on the SAME challenge ("medicine") with Ref, while allowing a DIFFERENT challenge ("water")
+	chkLeaderResp := doReq(client, "POST", "/api/v1/registrations/check-participants", map[string]interface{}{
+		"challenge_slug": "medicine",
+		"emails":         []string{"leader@test.in"},
+	})
+	var chkLeaderBody struct {
+		Data struct {
+			Conflicts []struct {
+				Email          string `json:"email"`
+				ConflictReason string `json:"conflict_reason"`
+				Message        string `json:"message"`
+			} `json:"conflicts"`
+		} `json:"data"`
+	}
+	_ = json.NewDecoder(chkLeaderResp.Body).Decode(&chkLeaderBody)
+	chkLeaderResp.Body.Close()
+	if chkLeaderResp.StatusCode != 200 || len(chkLeaderBody.Data.Conflicts) != 1 || !strings.Contains(chkLeaderBody.Data.Conflicts[0].Message, "PMRG-CFS-") {
+		t.Fatalf("expected conflict with registration code for leader@test.in on same challenge, got status=%d conflicts=%+v", chkLeaderResp.StatusCode, chkLeaderBody.Data.Conflicts)
+	}
+
+	chkOtherResp := doReq(client, "POST", "/api/v1/registrations/check-participants", map[string]interface{}{
+		"challenge_slug": "water",
+		"emails":         []string{"leader@test.in"},
+	})
+	var chkOtherBody struct {
+		Data struct {
+			Conflicts []struct {
+				Email string `json:"email"`
+			} `json:"conflicts"`
+		} `json:"data"`
+	}
+	_ = json.NewDecoder(chkOtherResp.Body).Decode(&chkOtherBody)
+	chkOtherResp.Body.Close()
+	if chkOtherResp.StatusCode != 200 || len(chkOtherBody.Data.Conflicts) != 0 {
+		t.Fatalf("expected 0 conflicts for leader@test.in on second challenge (water), got status=%d conflicts=%+v", chkOtherResp.StatusCode, chkOtherBody.Data.Conflicts)
+	}
+
+	// (b) Teammate meera@test.in cannot register a second time as Solo (and gets explicit participant email error)
+	meeraJar, _ := cookiejar.New(nil)
+	meeraClient := &http.Client{Jar: meeraJar}
+	mCsrfResp, _ := meeraClient.Get(ts.URL + "/api/v1/auth/csrf")
+	var mCsrf struct {
+		Data struct {
+			CSRFToken string `json:"csrf_token"`
+		} `json:"data"`
+	}
+	_ = json.NewDecoder(mCsrfResp.Body).Decode(&mCsrf)
+	mCsrfResp.Body.Close()
+	doMeeraReq := func(method, path string, payload interface{}) *http.Response {
+		var body io.Reader
+		if payload != nil {
+			b, _ := json.Marshal(payload)
+			body = bytes.NewReader(b)
+		}
+		req, _ := http.NewRequest(method, ts.URL+path, body)
+		req.Header.Set("Origin", "http://localhost:3000")
+		req.Header.Set("Content-Type", "application/json")
+		csrfVal := mCsrf.Data.CSRFToken
+		for _, c := range meeraJar.Cookies(req.URL) {
+			if c.Name == auth.CookieCSRF && c.Value != "" {
+				csrfVal = c.Value
+			}
+		}
+		req.Header.Set("X-CSRF-Token", csrfVal)
+		resp, err := meeraClient.Do(req)
+		if err != nil {
+			t.Fatalf("meera req %s %s: %v", method, path, err)
+		}
+		return resp
+	}
+	mOtp := doMeeraReq("POST", "/api/v1/auth/send-otp", map[string]string{"email": "meera@test.in"})
+	var mOtpData struct {
+		Data struct {
+			DevOTP string `json:"dev_otp"`
+		} `json:"data"`
+	}
+	_ = json.NewDecoder(mOtp.Body).Decode(&mOtpData)
+	mOtp.Body.Close()
+	mv := doMeeraReq("POST", "/api/v1/auth/verify-otp", map[string]string{"email": "meera@test.in", "otp": mOtpData.Data.DevOTP})
+	mv.Body.Close()
+
+	soloPayload := map[string]interface{}{
+		"registration_type": "solo",
+		"challenge_slug":    "medicine",
+		"team_info": map[string]interface{}{
+			"primary_languages":   []string{"Go"},
+			"technical_skills":    []string{"APIs"},
+			"technical_interests": "Building an independent solo prototype for medicine availability checks across clinics.",
+		},
+		"participants": []map[string]interface{}{
+			{
+				"full_name":            "Meera Pro",
+				"email":                "meera@test.in",
+				"phone":                "+919876543211",
+				"participant_category": "working_professional",
+				"organisation":         "HealthGrid",
+				"designation":          "Backend Engineer",
+				"experience_years":     3.0,
+				"industry_domain":      "Healthcare",
+				"city":                 "Bengaluru",
+				"state":                "Karnataka",
+				"country":              "India",
+				"is_team_leader":       true,
+			},
+		},
+		"fee_commitment_accepted": true,
+		"consent_accurate":        true,
+		"consent_rules":           true,
+		"consent_terms":           true,
+		"consent_privacy":         true,
+	}
+	soloConflictResp := doMeeraReq("POST", "/api/v1/registrations", soloPayload)
+	soloConflictBytes, _ := io.ReadAll(soloConflictResp.Body)
+	soloConflictResp.Body.Close()
+	if soloConflictResp.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(string(soloConflictBytes), "participants.0.email") {
+		t.Fatalf("expected 422 participants.0.email conflict for meera@test.in registering solo after team membership, got status=%d body=%s", soloConflictResp.StatusCode, string(soloConflictBytes))
+	}
+
+	// 13. Controlled Multi-Challenge Participation (cap=2) & Problem-Wise Payment Traceability:
+	// (a) Isolated drafts per challenge do not overwrite each other
+	dWater := doMeeraReq("PUT", "/api/v1/registrations/draft", map[string]interface{}{
+		"current_step": 3, "registration_type": "solo", "challenge_slug": "water", "payload": map[string]string{"track": "water"},
+	})
+	dWater.Body.Close()
+	dReading := doMeeraReq("PUT", "/api/v1/registrations/draft", map[string]interface{}{
+		"current_step": 4, "registration_type": "solo", "challenge_slug": "reading", "payload": map[string]string{"track": "reading"},
+	})
+	dReading.Body.Close()
+	if dWater.StatusCode != 200 || dReading.StatusCode != 200 {
+		t.Fatalf("expected 200 saving isolated drafts, got water=%d reading=%d", dWater.StatusCode, dReading.StatusCode)
+	}
+	getW := doMeeraReq("GET", "/api/v1/registrations/draft?challenge_slug=water", nil)
+	getWBytes, _ := io.ReadAll(getW.Body)
+	getW.Body.Close()
+	if getW.StatusCode != 200 || !strings.Contains(string(getWBytes), `"track":"water"`) {
+		t.Fatalf("expected isolated water draft, got status=%d body=%s", getW.StatusCode, string(getWBytes))
+	}
+
+	// (b) Meera registers & pays separately for 2nd challenge ("water")
+	waterPayload := map[string]interface{}{
+		"registration_type": "solo",
+		"challenge_slug":    "water",
+		"team_info":         soloPayload["team_info"],
+		"participants":      soloPayload["participants"],
+		"fee_commitment_accepted": true,
+		"consent_accurate":        true,
+		"consent_rules":           true,
+		"consent_terms":           true,
+		"consent_privacy":         true,
+	}
+	waterResp := doMeeraReq("POST", "/api/v1/registrations", waterPayload)
+	var waterReg struct {
+		Data struct {
+			Registration struct {
+				ID               string `json:"id"`
+				RegistrationCode string `json:"registration_code"`
+				ChallengeSlug    string `json:"challenge_slug"`
+			} `json:"registration"`
+		} `json:"data"`
+	}
+	_ = json.NewDecoder(waterResp.Body).Decode(&waterReg)
+	waterResp.Body.Close()
+	if waterResp.StatusCode != 201 || waterReg.Data.Registration.ChallengeSlug != "water" {
+		t.Fatalf("expected 201 on second challenge (water), got status=%d body=%+v", waterResp.StatusCode, waterReg)
+	}
+	waterID := waterReg.Data.Registration.ID
+
+	// Unlock & pay for water challenge
+	wUnlock := doSuperReq("POST", "/api/v1/admin/registrations/"+waterID+"/payment-access", map[string]interface{}{
+		"action": "enable_payment", "due_in_hours": 24,
+	})
+	wUnlock.Body.Close()
+	wOrdResp := doMeeraReq("POST", "/api/v1/payments/create-order", map[string]string{"registration_id": waterID})
+	var wOrdBody struct {
+		Data struct {
+			Payment struct {
+				OrderID string `json:"order_id"`
+			} `json:"payment"`
+		} `json:"data"`
+	}
+	_ = json.NewDecoder(wOrdResp.Body).Decode(&wOrdBody)
+	wOrdResp.Body.Close()
+	if wOrdResp.StatusCode != 201 {
+		t.Fatalf("expected 201 creating order for water registration, got %d", wOrdResp.StatusCode)
+	}
+	wVer := doMeeraReq("POST", "/api/v1/payments/verify", map[string]string{
+		"order_id": wOrdBody.Data.Payment.OrderID, "simulate_outcome": "success",
+	})
+	wVer.Body.Close()
+	if wVer.StatusCode != 200 {
+		t.Fatalf("expected 200 verifying water payment, got %d", wVer.StatusCode)
+	}
+
+	// (c) Attempting a 3rd challenge ("reading") must be blocked by max_challenges_per_participant = 2
+	readingPayload := map[string]interface{}{
+		"registration_type": "solo",
+		"challenge_slug":    "reading",
+		"team_info":         soloPayload["team_info"],
+		"participants":      soloPayload["participants"],
+		"fee_commitment_accepted": true,
+		"consent_accurate":        true,
+		"consent_rules":           true,
+		"consent_terms":           true,
+		"consent_privacy":         true,
+	}
+	thirdResp := doMeeraReq("POST", "/api/v1/registrations", readingPayload)
+	thirdBytes, _ := io.ReadAll(thirdResp.Body)
+	thirdResp.Body.Close()
+	if thirdResp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 quota block on 3rd challenge when max=2, got status=%d body=%s", thirdResp.StatusCode, string(thirdBytes))
+	}
+
+	// (d) Admin Payments API returns challenge_slug/challenge_title and filters problem-wise
+	adminPayWater := doSuperReq("GET", "/api/v1/admin/payments?challenge_slug=water&status=SUCCESS", nil)
+	var adminPayBody struct {
+		Data struct {
+			Payments []struct {
+				OrderID        string `json:"order_id"`
+				ChallengeSlug  string `json:"challenge_slug"`
+				ChallengeTitle string `json:"challenge_title"`
+			} `json:"payments"`
+		} `json:"data"`
+	}
+	_ = json.NewDecoder(adminPayWater.Body).Decode(&adminPayBody)
+	adminPayWater.Body.Close()
+	if adminPayWater.StatusCode != 200 || len(adminPayBody.Data.Payments) != 1 || adminPayBody.Data.Payments[0].ChallengeSlug != "water" || adminPayBody.Data.Payments[0].ChallengeTitle == "" {
+		t.Fatalf("expected 1 filtered water payment with challenge_title, got status=%d body=%+v", adminPayWater.StatusCode, adminPayBody)
 	}
 }

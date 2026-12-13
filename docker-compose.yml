@@ -1,4 +1,22 @@
 services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: pmrg_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: pmrg_user
+      POSTGRES_PASSWORD: pmrg_dev_password
+      POSTGRES_DB: pmrg_challenge
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pmrg_user -d pmrg_challenge"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
   redis:
     image: redis:7-alpine
     container_name: pmrg_redis
@@ -32,4 +50,5 @@ services:
         condition: service_healthy
 
 volumes:
+  postgres_data:
   redis_data:

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/csv"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -89,20 +90,9 @@ type RegistrationSummary struct {
 	CreatedAt              string     `json:"created_at"`
 }
 
-func (s *AdminService) ListRegistrations(ctx context.Context, f RegistrationFilter) ([]RegistrationSummary, int, error) {
-	if s.regSvc != nil {
-		_, _ = s.regSvc.ExpireOverduePaymentWindowsThrottled(ctx)
-	}
-	if f.Page < 1 {
-		f.Page = 1
-	}
-	if f.Limit < 1 || f.Limit > 100 {
-		f.Limit = 25
-	}
-
-	var args []interface{}
+func buildRegistrationFilterQuery(f RegistrationFilter) (whereClause, orderBy string, args []interface{}, argIdx int) {
 	var where []string
-	argIdx := 1
+	argIdx = 1
 
 	if q := strings.TrimSpace(f.Search); q != "" {
 		where = append(where, fmt.Sprintf(`(
@@ -135,7 +125,7 @@ func (s *AdminService) ListRegistrations(ctx context.Context, f RegistrationFilt
 		argIdx++
 	}
 	if f.WillingToPay != "" {
-		where = append(where, fmt.Sprintf("r.willing_to_pay = $%d", argIdx))
+		where = append(where, fmt.Sprintf("COALESCE(rr.willing_to_pay, 'PENDING') = $%d", argIdx))
 		args = append(args, strings.ToUpper(f.WillingToPay))
 		argIdx++
 	}
@@ -150,28 +140,43 @@ func (s *AdminService) ListRegistrations(ctx context.Context, f RegistrationFilt
 		argIdx++
 	}
 
-	whereClause := ""
 	if len(where) > 0 {
 		whereClause = "WHERE " + strings.Join(where, " AND ")
 	}
+
+	orderBy = "ORDER BY r.created_at DESC"
+	switch f.Sort {
+	case "intent_score_desc":
+		orderBy = "ORDER BY COALESCE(rr.intent_score, 0) DESC, r.created_at DESC"
+	case "willingness":
+		orderBy = "ORDER BY CASE COALESCE(rr.willing_to_pay, 'PENDING') WHEN 'YES' THEN 0 WHEN 'PENDING' THEN 1 ELSE 2 END, COALESCE(rr.intent_score, 0) DESC, r.created_at DESC"
+	}
+	return whereClause, orderBy, args, argIdx
+}
+
+func (s *AdminService) ListRegistrations(ctx context.Context, f RegistrationFilter) ([]RegistrationSummary, int, error) {
+	if s.regSvc != nil {
+		_, _ = s.regSvc.ExpireOverduePaymentWindowsThrottled(ctx)
+	}
+	if f.Page < 1 {
+		f.Page = 1
+	}
+	if f.Limit < 1 || f.Limit > 100 {
+		f.Limit = 25
+	}
+
+	whereClause, orderBy, args, argIdx := buildRegistrationFilterQuery(f)
 
 	countQuery := fmt.Sprintf(`
 		SELECT COUNT(*)
 		FROM registrations r
 		JOIN challenges c ON c.id = r.challenge_id
+		LEFT JOIN registration_reviews rr ON rr.registration_id = r.id
 		%s
 	`, whereClause)
 	var total int
 	if err := s.pool.QueryRow(ctx, countQuery, args...).Scan(&total); err != nil {
 		return nil, 0, err
-	}
-
-	orderBy := "ORDER BY r.created_at DESC"
-	switch f.Sort {
-	case "intent_score_desc":
-		orderBy = "ORDER BY r.intent_score DESC, r.created_at DESC"
-	case "willingness":
-		orderBy = "ORDER BY CASE r.willing_to_pay WHEN 'YES' THEN 0 WHEN 'PENDING' THEN 1 ELSE 2 END, r.intent_score DESC, r.created_at DESC"
 	}
 
 	offset := (f.Page - 1) * f.Limit
@@ -181,11 +186,12 @@ func (s *AdminService) ListRegistrations(ctx context.Context, f RegistrationFilt
 		       COALESCE(pl.full_name, ''), COALESCE(pl.state, ''), COALESCE(pl.participant_category, ''),
 		       r.total_amount, r.gst_rate_percent, r.initial_base_fee_inr, r.initial_gst_inr, r.initial_fee_inr, r.selection_fee_inr,
 		       r.registration_status, r.payment_status,
-		       r.intent_score, r.payment_readiness, r.fee_commitment_accepted,
-		       r.willing_to_pay, COALESCE(r.willingness_note, ''), r.willingness_requested_at, r.payment_unlocked, r.payment_due_at,
+		       COALESCE(rr.intent_score, 0), COALESCE(rr.payment_readiness, 'SELF_OR_TEAM'), COALESCE(rr.fee_commitment_accepted, FALSE),
+		       COALESCE(rr.willing_to_pay, 'PENDING'), COALESCE(rr.willingness_note, ''), rr.willingness_requested_at, COALESCE(rr.payment_unlocked, FALSE), rr.payment_due_at,
 		       TO_CHAR(r.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
 		FROM registrations r
 		JOIN challenges c ON c.id = r.challenge_id
+		LEFT JOIN registration_reviews rr ON rr.registration_id = r.id
 		LEFT JOIN participants pl ON pl.registration_id = r.id AND pl.is_team_leader = TRUE
 		%s
 		%s
@@ -231,48 +237,328 @@ func sanitizeCSVCell(v string) string {
 	return v
 }
 
+func joinJSONStringArray(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var items []string
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return ""
+	}
+	return strings.Join(items, ", ")
+}
+
+type csvExportRow struct {
+	id                    uuid.UUID
+	registrationCode      string
+	challengeSector       string
+	registrationType      string
+	teamSize              int
+	teamName              string
+	leaderEmail           string
+	totalAmount           int
+	gstRatePercent        int
+	initialBaseFeeINR     int
+	initialGSTINR         int
+	initialFeeINR         int
+	selectionFeeINR       int
+	intentScore           int
+	paymentReadiness      string
+	feeCommitmentAccepted bool
+	willingToPay          string
+	willingnessNote       string
+	paymentUnlocked       bool
+	paymentDueAt          *time.Time
+	registrationStatus    string
+	paymentStatus         string
+	selectionStatus       string
+	adminDecisionNote     string
+	consentAccurate       bool
+	consentRules          bool
+	consentTerms          bool
+	consentPrivacy        bool
+	consentVersion        string
+	consentAcceptedAt     *time.Time
+	confirmedAt           *time.Time
+	createdAt             string
+	primaryLanguages      []byte
+	technicalSkills       []byte
+	techStack             []byte
+	teamGitHubURL         string
+	teamLinkedInURL       string
+	solutionApproach      string
+	latestOrderID         string
+	latestTransactionID   string
+	latestProvider        string
+	latestPaymentAmount   int
+}
+
+type csvParticipant struct {
+	fullName           string
+	email              string
+	phone              string
+	category           string
+	city               string
+	state              string
+	country            string
+	isLeader           bool
+	collegeName        string
+	degree             string
+	branch             string
+	currentYearOfStudy string
+	graduationYear     *int
+	collegeCity        string
+	collegeState       string
+	organisation       string
+	designation        string
+	experienceYears    *float64
+	industryDomain     string
+	currentOccupation  string
+}
+
 func (s *AdminService) ExportRegistrationsCSV(ctx context.Context, f RegistrationFilter) ([]byte, bool, error) {
-	f.Page = 1
-	f.Limit = 5000
-	items, total, err := s.ListRegistrations(ctx, f)
+	if s.regSvc != nil {
+		_, _ = s.regSvc.ExpireOverduePaymentWindowsThrottled(ctx)
+	}
+	const maxExportRows = 5000
+	whereClause, orderBy, args, argIdx := buildRegistrationFilterQuery(f)
+
+	var total int
+	countQuery := fmt.Sprintf(`
+		SELECT COUNT(*)
+		FROM registrations r
+		JOIN challenges c ON c.id = r.challenge_id
+		LEFT JOIN registration_reviews rr ON rr.registration_id = r.id
+		%s
+	`, whereClause)
+	if err := s.pool.QueryRow(ctx, countQuery, args...).Scan(&total); err != nil {
+		return nil, false, err
+	}
+
+	query := fmt.Sprintf(`
+		SELECT r.id, r.registration_code, c.sector, r.registration_type, r.team_size,
+		       COALESCE(r.team_name, ''), r.team_leader_email,
+		       r.total_amount, r.gst_rate_percent, r.initial_base_fee_inr, r.initial_gst_inr, r.initial_fee_inr, r.selection_fee_inr,
+		       COALESCE(rr.intent_score, 0), COALESCE(rr.payment_readiness, 'SELF_OR_TEAM'), COALESCE(rr.fee_commitment_accepted, FALSE),
+		       COALESCE(rr.willing_to_pay, 'PENDING'), COALESCE(rr.willingness_note, ''),
+		       COALESCE(rr.payment_unlocked, FALSE), rr.payment_due_at,
+		       r.registration_status, r.payment_status, r.selection_status, COALESCE(rr.admin_decision_note, ''),
+		       COALESCE(rc.consent_accurate, FALSE), COALESCE(rc.consent_rules, FALSE), COALESCE(rc.consent_terms, FALSE), COALESCE(rc.consent_privacy, FALSE),
+		       COALESCE(rc.consent_version, ''), rc.consent_accepted_at, r.confirmed_at,
+		       TO_CHAR(r.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+		       COALESCE(t.primary_languages, '[]'::jsonb), COALESCE(t.technical_skills, '[]'::jsonb), COALESCE(t.tech_stack, '[]'::jsonb),
+		       COALESCE(t.github_url, ''), COALESCE(t.linkedin_url, ''), COALESCE(rp.solution_approach, ''),
+		       COALESCE(lp.order_id, ''), COALESCE(lp.transaction_id, ''), COALESCE(lp.provider, ''), COALESCE(lp.amount, 0)
+		FROM registrations r
+		JOIN challenges c ON c.id = r.challenge_id
+		LEFT JOIN registration_reviews rr ON rr.registration_id = r.id
+		LEFT JOIN registration_consents rc ON rc.registration_id = r.id
+		LEFT JOIN registration_proposals rp ON rp.registration_id = r.id
+		LEFT JOIN teams t ON t.id = r.team_id
+		LEFT JOIN LATERAL (
+			SELECT p.order_id, COALESCE(p.transaction_id, '') AS transaction_id, p.provider, p.amount
+			FROM payments p
+			WHERE p.registration_id = r.id
+			ORDER BY CASE WHEN p.payment_status = 'SUCCESS' THEN 0 ELSE 1 END, p.created_at DESC
+			LIMIT 1
+		) lp ON TRUE
+		%s
+		%s
+		LIMIT $%d
+	`, whereClause, orderBy, argIdx)
+	args = append(args, maxExportRows)
+
+	rows, err := s.pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, false, err
 	}
-	truncated := total > len(items)
+	defer rows.Close()
+
+	var exportRows []csvExportRow
+	var regIDs []uuid.UUID
+	for rows.Next() {
+		var row csvExportRow
+		if err := rows.Scan(
+			&row.id, &row.registrationCode, &row.challengeSector, &row.registrationType, &row.teamSize,
+			&row.teamName, &row.leaderEmail,
+			&row.totalAmount, &row.gstRatePercent, &row.initialBaseFeeINR, &row.initialGSTINR, &row.initialFeeINR, &row.selectionFeeINR,
+			&row.intentScore, &row.paymentReadiness, &row.feeCommitmentAccepted,
+			&row.willingToPay, &row.willingnessNote,
+			&row.paymentUnlocked, &row.paymentDueAt,
+			&row.registrationStatus, &row.paymentStatus, &row.selectionStatus, &row.adminDecisionNote,
+			&row.consentAccurate, &row.consentRules, &row.consentTerms, &row.consentPrivacy,
+			&row.consentVersion, &row.consentAcceptedAt, &row.confirmedAt,
+			&row.createdAt,
+			&row.primaryLanguages, &row.technicalSkills, &row.techStack,
+			&row.teamGitHubURL, &row.teamLinkedInURL, &row.solutionApproach,
+			&row.latestOrderID, &row.latestTransactionID, &row.latestProvider, &row.latestPaymentAmount,
+		); err != nil {
+			return nil, false, err
+		}
+		exportRows = append(exportRows, row)
+		regIDs = append(regIDs, row.id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+
+	truncated := total > len(exportRows)
+
+	leaders := make(map[uuid.UUID]csvParticipant)
+	membersByReg := make(map[uuid.UUID][]csvParticipant)
+	if len(regIDs) > 0 {
+		pRows, pErr := s.pool.Query(ctx, `
+			SELECT p.registration_id, p.full_name, p.email, COALESCE(p.phone, ''), p.participant_category,
+			       COALESCE(p.city, ''), COALESCE(p.state, ''), COALESCE(p.country, ''), p.is_team_leader,
+			       COALESCE(pa.college_name, ''), COALESCE(pa.degree, ''), COALESCE(pa.branch, ''),
+			       COALESCE(pa.current_year_of_study, ''), pa.graduation_year, COALESCE(pa.college_city, ''), COALESCE(pa.college_state, ''),
+			       COALESCE(pp.organisation, ''), COALESCE(pp.designation, ''), pp.experience_years,
+			       COALESCE(pp.industry_domain, ''), COALESCE(pp.current_occupation, '')
+			FROM participants p
+			LEFT JOIN participant_academic_profiles pa ON pa.participant_id = p.id
+			LEFT JOIN participant_professional_profiles pp ON pp.participant_id = p.id
+			WHERE p.registration_id = ANY($1::uuid[])
+			ORDER BY p.is_team_leader DESC, p.created_at ASC
+		`, regIDs)
+		if pErr != nil {
+			return nil, false, pErr
+		}
+		defer pRows.Close()
+		for pRows.Next() {
+			var rid uuid.UUID
+			var pt csvParticipant
+			if err := pRows.Scan(
+				&rid, &pt.fullName, &pt.email, &pt.phone, &pt.category,
+				&pt.city, &pt.state, &pt.country, &pt.isLeader,
+				&pt.collegeName, &pt.degree, &pt.branch,
+				&pt.currentYearOfStudy, &pt.graduationYear, &pt.collegeCity, &pt.collegeState,
+				&pt.organisation, &pt.designation, &pt.experienceYears,
+				&pt.industryDomain, &pt.currentOccupation,
+			); err != nil {
+				return nil, false, err
+			}
+			if pt.isLeader {
+				leaders[rid] = pt
+			} else {
+				membersByReg[rid] = append(membersByReg[rid], pt)
+			}
+		}
+		if err := pRows.Err(); err != nil {
+			return nil, false, err
+		}
+	}
 
 	var buf bytes.Buffer
 	w := csv.NewWriter(&buf)
 	_ = w.Write([]string{
 		"Registration ID", "Challenge", "Type", "Team Size", "Team Name",
-		"Leader Name", "Leader Email", "Leader Category", "State",
-		"Total Fee (INR)", "Initial Fee (INR)", "Intent Score", "Payment Readiness", "Willing To Pay",
-		"Payment Unlocked", "Payment Due At", "Registration Status", "Payment Status", "Created At (UTC)",
+		"Leader Name", "Leader Email", "Leader Phone", "Leader Category",
+		"Leader City", "Leader State", "Leader Country",
+		"Leader College / University", "Leader Degree", "Leader Branch", "Leader Study Year", "Leader Graduation Year", "Leader College City", "Leader College State",
+		"Leader Organisation", "Leader Designation", "Leader Experience (Yrs)", "Leader Industry Domain", "Leader Occupation",
+		"Team Members Details",
+		"Primary Languages", "Technical Skills", "Tech Stack", "Team GitHub URL", "Team LinkedIn URL", "Initial Solution Approach",
+		"Total Fee (INR)", "GST Rate (%)", "Initial Base Fee (INR)", "Initial GST (INR)", "Initial Fee (INR)", "Selection Fee (INR)",
+		"Intent Score", "Payment Readiness", "Fee Commitment Accepted", "Willing To Pay", "Willingness Note",
+		"Payment Unlocked", "Payment Due At (UTC)",
+		"Latest Order ID", "Latest Transaction ID", "Latest Payment Provider", "Latest Payment Amount (INR)",
+		"Registration Status", "Payment Status", "Selection Status", "Admin Decision Note",
+		"Consent Accurate", "Consent Rules", "Consent Terms", "Consent Privacy", "Consent Version", "Consent Accepted At (UTC)",
+		"Confirmed At (UTC)", "Created At (UTC)",
 	})
-	for _, it := range items {
-		dueStr := ""
-		if it.PaymentDueAt != nil {
-			dueStr = it.PaymentDueAt.UTC().Format(time.RFC3339)
+
+	fmtTime := func(t *time.Time) string {
+		if t == nil {
+			return ""
 		}
+		return t.UTC().Format(time.RFC3339)
+	}
+
+	for _, it := range exportRows {
+		leader := leaders[it.id]
+		gradYearStr := ""
+		if leader.graduationYear != nil {
+			gradYearStr = fmt.Sprintf("%d", *leader.graduationYear)
+		}
+		expYearsStr := ""
+		if leader.experienceYears != nil {
+			expYearsStr = fmt.Sprintf("%.1f", *leader.experienceYears)
+		}
+
+		var memberSummaries []string
+		for _, m := range membersByReg[it.id] {
+			affiliation := m.collegeName
+			if affiliation == "" {
+				affiliation = m.organisation
+			}
+			if affiliation == "" {
+				affiliation = m.currentOccupation
+			}
+			memberSummaries = append(memberSummaries, fmt.Sprintf("%s <%s> | %s | %s | %s | %s, %s",
+				m.fullName, m.email, m.phone, m.category, affiliation, m.city, m.state))
+		}
+
 		_ = w.Write([]string{
-			sanitizeCSVCell(it.RegistrationCode),
-			sanitizeCSVCell(it.ChallengeSector),
-			sanitizeCSVCell(it.RegistrationType),
-			fmt.Sprintf("%d", it.TeamSize),
-			sanitizeCSVCell(it.TeamName),
-			sanitizeCSVCell(it.LeaderName),
-			sanitizeCSVCell(it.TeamLeaderEmail),
-			sanitizeCSVCell(it.LeaderCategory),
-			sanitizeCSVCell(it.LeaderState),
-			fmt.Sprintf("%d", it.TotalAmount),
-			fmt.Sprintf("%d", it.InitialFeeINR),
-			fmt.Sprintf("%d", it.IntentScore),
-			sanitizeCSVCell(it.PaymentReadiness),
-			sanitizeCSVCell(it.WillingToPay),
-			fmt.Sprintf("%v", it.PaymentUnlocked),
-			sanitizeCSVCell(dueStr),
-			sanitizeCSVCell(it.RegistrationStatus),
-			sanitizeCSVCell(it.PaymentStatus),
-			sanitizeCSVCell(it.CreatedAt),
+			sanitizeCSVCell(it.registrationCode),
+			sanitizeCSVCell(it.challengeSector),
+			sanitizeCSVCell(it.registrationType),
+			fmt.Sprintf("%d", it.teamSize),
+			sanitizeCSVCell(it.teamName),
+			sanitizeCSVCell(leader.fullName),
+			sanitizeCSVCell(it.leaderEmail),
+			sanitizeCSVCell(leader.phone),
+			sanitizeCSVCell(leader.category),
+			sanitizeCSVCell(leader.city),
+			sanitizeCSVCell(leader.state),
+			sanitizeCSVCell(leader.country),
+			sanitizeCSVCell(leader.collegeName),
+			sanitizeCSVCell(leader.degree),
+			sanitizeCSVCell(leader.branch),
+			sanitizeCSVCell(leader.currentYearOfStudy),
+			gradYearStr,
+			sanitizeCSVCell(leader.collegeCity),
+			sanitizeCSVCell(leader.collegeState),
+			sanitizeCSVCell(leader.organisation),
+			sanitizeCSVCell(leader.designation),
+			expYearsStr,
+			sanitizeCSVCell(leader.industryDomain),
+			sanitizeCSVCell(leader.currentOccupation),
+			sanitizeCSVCell(strings.Join(memberSummaries, "; ")),
+			sanitizeCSVCell(joinJSONStringArray(it.primaryLanguages)),
+			sanitizeCSVCell(joinJSONStringArray(it.technicalSkills)),
+			sanitizeCSVCell(joinJSONStringArray(it.techStack)),
+			sanitizeCSVCell(it.teamGitHubURL),
+			sanitizeCSVCell(it.teamLinkedInURL),
+			sanitizeCSVCell(it.solutionApproach),
+			fmt.Sprintf("%d", it.totalAmount),
+			fmt.Sprintf("%d", it.gstRatePercent),
+			fmt.Sprintf("%d", it.initialBaseFeeINR),
+			fmt.Sprintf("%d", it.initialGSTINR),
+			fmt.Sprintf("%d", it.initialFeeINR),
+			fmt.Sprintf("%d", it.selectionFeeINR),
+			fmt.Sprintf("%d", it.intentScore),
+			sanitizeCSVCell(it.paymentReadiness),
+			fmt.Sprintf("%v", it.feeCommitmentAccepted),
+			sanitizeCSVCell(it.willingToPay),
+			sanitizeCSVCell(it.willingnessNote),
+			fmt.Sprintf("%v", it.paymentUnlocked),
+			sanitizeCSVCell(fmtTime(it.paymentDueAt)),
+			sanitizeCSVCell(it.latestOrderID),
+			sanitizeCSVCell(it.latestTransactionID),
+			sanitizeCSVCell(it.latestProvider),
+			fmt.Sprintf("%d", it.latestPaymentAmount),
+			sanitizeCSVCell(it.registrationStatus),
+			sanitizeCSVCell(it.paymentStatus),
+			sanitizeCSVCell(it.selectionStatus),
+			sanitizeCSVCell(it.adminDecisionNote),
+			fmt.Sprintf("%v", it.consentAccurate),
+			fmt.Sprintf("%v", it.consentRules),
+			fmt.Sprintf("%v", it.consentTerms),
+			fmt.Sprintf("%v", it.consentPrivacy),
+			sanitizeCSVCell(it.consentVersion),
+			sanitizeCSVCell(fmtTime(it.consentAcceptedAt)),
+			sanitizeCSVCell(fmtTime(it.confirmedAt)),
+			sanitizeCSVCell(it.createdAt),
 		})
 	}
 	w.Flush()
@@ -281,12 +567,16 @@ func (s *AdminService) ExportRegistrationsCSV(ctx context.Context, f Registratio
 
 type PaymentRecordView struct {
 	models.Payment
-	RegistrationCode string `json:"registration_code"`
-	TeamLeaderEmail  string `json:"team_leader_email"`
-	TeamName         string `json:"team_name"`
+	RegistrationCode string    `json:"registration_code"`
+	TeamLeaderEmail  string    `json:"team_leader_email"`
+	TeamName         string    `json:"team_name"`
+	ChallengeID      uuid.UUID `json:"challenge_id"`
+	ChallengeSlug    string    `json:"challenge_slug"`
+	ChallengeSector  string    `json:"challenge_sector"`
+	ChallengeTitle   string    `json:"challenge_title"`
 }
 
-func (s *AdminService) ListPayments(ctx context.Context, status string, page, limit int) ([]PaymentRecordView, int, error) {
+func (s *AdminService) ListPayments(ctx context.Context, status, challengeSlug, paymentStage, search string, page, limit int) ([]PaymentRecordView, int, error) {
 	if page < 1 {
 		page = 1
 	}
@@ -295,14 +585,44 @@ func (s *AdminService) ListPayments(ctx context.Context, status string, page, li
 	}
 
 	var args []interface{}
+	var conds []string
+	if strings.TrimSpace(status) != "" {
+		args = append(args, strings.ToUpper(strings.TrimSpace(status)))
+		conds = append(conds, fmt.Sprintf("p.payment_status = $%d", len(args)))
+	}
+	if strings.TrimSpace(challengeSlug) != "" {
+		args = append(args, strings.ToLower(strings.TrimSpace(challengeSlug)))
+		conds = append(conds, fmt.Sprintf("LOWER(c.slug) = $%d", len(args)))
+	}
+	if strings.TrimSpace(paymentStage) != "" {
+		args = append(args, strings.ToUpper(strings.TrimSpace(paymentStage)))
+		conds = append(conds, fmt.Sprintf("COALESCE(p.payment_stage, 'INITIAL') = $%d", len(args)))
+	}
+	if strings.TrimSpace(search) != "" {
+		args = append(args, "%"+strings.TrimSpace(search)+"%")
+		n := len(args)
+		conds = append(conds, fmt.Sprintf(`(
+			p.order_id ILIKE $%d OR
+			COALESCE(p.transaction_id, '') ILIKE $%d OR
+			r.registration_code ILIKE $%d OR
+			r.team_leader_email ILIKE $%d OR
+			COALESCE(r.team_name, '') ILIKE $%d OR
+			COALESCE(c.title, '') ILIKE $%d
+		)`, n, n, n, n, n, n))
+	}
 	where := ""
-	if status != "" {
-		where = "WHERE p.payment_status = $1"
-		args = append(args, strings.ToUpper(status))
+	if len(conds) > 0 {
+		where = "WHERE " + strings.Join(conds, " AND ")
 	}
 
 	var total int
-	if err := s.pool.QueryRow(ctx, "SELECT COUNT(*) FROM payments p "+where, args...).Scan(&total); err != nil {
+	countQuery := `
+		SELECT COUNT(*)
+		FROM payments p
+		JOIN registrations r ON r.id = p.registration_id
+		LEFT JOIN challenges c ON c.id = r.challenge_id
+	` + where
+	if err := s.pool.QueryRow(ctx, countQuery, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 
@@ -314,10 +634,16 @@ func (s *AdminService) ListPayments(ctx context.Context, status string, page, li
 	query := fmt.Sprintf(`
 		SELECT p.id, p.registration_id, p.order_id, COALESCE(p.transaction_id, ''), p.amount, p.currency,
 		       p.provider, COALESCE(p.payment_stage, 'INITIAL'), p.payment_status, COALESCE(p.provider_reference, ''), COALESCE(p.provider_session_id, ''),
-		       COALESCE(p.failure_reason, ''), p.verified_at, p.created_at, p.updated_at,
-		       r.registration_code, r.team_leader_email, COALESCE(r.team_name, '')
+		       COALESCE(p.failure_reason, ''),
+		       COALESCE((SELECT pr.refund_id FROM payment_refunds pr WHERE pr.payment_id = p.id ORDER BY pr.created_at DESC LIMIT 1), ''),
+		       COALESCE((SELECT SUM(pr.amount) FROM payment_refunds pr WHERE pr.payment_id = p.id AND pr.refund_status IN ('PENDING', 'SUCCESS')), 0),
+		       (SELECT MAX(pr.refunded_at) FROM payment_refunds pr WHERE pr.payment_id = p.id AND pr.refund_status = 'SUCCESS'),
+		       p.verified_at, p.created_at, p.updated_at,
+		       r.registration_code, r.team_leader_email, COALESCE(r.team_name, ''),
+		       r.challenge_id, COALESCE(c.slug, ''), COALESCE(c.sector, ''), COALESCE(c.title, '')
 		FROM payments p
 		JOIN registrations r ON r.id = p.registration_id
+		LEFT JOIN challenges c ON c.id = r.challenge_id
 		%s
 		ORDER BY p.created_at DESC
 		LIMIT $%d OFFSET $%d
@@ -335,8 +661,9 @@ func (s *AdminService) ListPayments(ctx context.Context, status string, page, li
 		if err := rows.Scan(
 			&pr.ID, &pr.RegistrationID, &pr.OrderID, &pr.TransactionID, &pr.Amount, &pr.Currency,
 			&pr.Provider, &pr.PaymentStage, &pr.PaymentStatus, &pr.ProviderReference, &pr.ProviderSessionID,
-			&pr.FailureReason, &pr.VerifiedAt, &pr.CreatedAt, &pr.UpdatedAt,
+			&pr.FailureReason, &pr.RefundID, &pr.RefundAmount, &pr.RefundedAt, &pr.VerifiedAt, &pr.CreatedAt, &pr.UpdatedAt,
 			&pr.RegistrationCode, &pr.TeamLeaderEmail, &pr.TeamName,
+			&pr.ChallengeID, &pr.ChallengeSlug, &pr.ChallengeSector, &pr.ChallengeTitle,
 		); err != nil {
 			return nil, 0, err
 		}
@@ -485,16 +812,22 @@ func (s *AdminService) AdminUpdatePaymentAccess(ctx context.Context, regID uuid.
 	switch action {
 	case "enable_payment", "extend_deadline":
 		toStatus = "PAYMENT_ELIGIBLE"
+		if _, err = tx.Exec(ctx, `
+			UPDATE registrations SET registration_status = 'PAYMENT_ELIGIBLE', updated_at = NOW() WHERE id = $1
+		`, regID); err != nil {
+			return nil, err
+		}
 		_, err = tx.Exec(ctx, `
-			UPDATE registrations
-			SET payment_unlocked = TRUE,
-			    payment_unlocked_at = COALESCE(payment_unlocked_at, NOW()),
-			    payment_unlocked_by = $2,
-			    payment_due_at = $3,
-			    registration_status = 'PAYMENT_ELIGIBLE',
-			    admin_decision_note = COALESCE(NULLIF($4, ''), admin_decision_note),
-			    updated_at = NOW()
-			WHERE id = $1
+			INSERT INTO registration_reviews (
+				registration_id, payment_unlocked, payment_unlocked_at, payment_unlocked_by, payment_due_at, admin_decision_note
+			) VALUES ($1, TRUE, NOW(), $2, $3, NULLIF($4, ''))
+			ON CONFLICT (registration_id) DO UPDATE SET
+				payment_unlocked = TRUE,
+				payment_unlocked_at = COALESCE(registration_reviews.payment_unlocked_at, NOW()),
+				payment_unlocked_by = $2,
+				payment_due_at = $3,
+				admin_decision_note = COALESCE(NULLIF($4, ''), registration_reviews.admin_decision_note),
+				updated_at = NOW()
 		`, regID, adminID, dueAt, note)
 		historyReason = fmt.Sprintf("Payment window set until %s", dueAt.UTC().Format("02 Jan 2006 15:04 UTC"))
 		if note != "" {
@@ -502,53 +835,69 @@ func (s *AdminService) AdminUpdatePaymentAccess(ctx context.Context, regID uuid.
 		}
 	case "revoke_payment":
 		toStatus = "UNDER_REVIEW"
+		if _, err = tx.Exec(ctx, `
+			UPDATE registrations SET registration_status = 'UNDER_REVIEW', updated_at = NOW() WHERE id = $1
+		`, regID); err != nil {
+			return nil, err
+		}
 		_, err = tx.Exec(ctx, `
-			UPDATE registrations
-			SET payment_unlocked = FALSE,
-			    payment_due_at = NULL,
-			    registration_status = 'UNDER_REVIEW',
-			    admin_decision_note = COALESCE(NULLIF($2, ''), admin_decision_note),
-			    updated_at = NOW()
-			WHERE id = $1
+			INSERT INTO registration_reviews (registration_id, payment_unlocked, payment_due_at, admin_decision_note)
+			VALUES ($1, FALSE, NULL, NULLIF($2, ''))
+			ON CONFLICT (registration_id) DO UPDATE SET
+				payment_unlocked = FALSE,
+				payment_due_at = NULL,
+				admin_decision_note = COALESCE(NULLIF($2, ''), registration_reviews.admin_decision_note),
+				updated_at = NOW()
 		`, regID, note)
 		if historyReason == "" {
 			historyReason = "Admin revoked payment window back to Under Review"
 		}
 	case "waitlist":
 		toStatus = "WAITLISTED"
+		if _, err = tx.Exec(ctx, `
+			UPDATE registrations SET registration_status = 'WAITLISTED', updated_at = NOW() WHERE id = $1
+		`, regID); err != nil {
+			return nil, err
+		}
 		_, err = tx.Exec(ctx, `
-			UPDATE registrations
-			SET payment_unlocked = FALSE,
-			    payment_due_at = NULL,
-			    registration_status = 'WAITLISTED',
-			    admin_decision_note = COALESCE(NULLIF($2, ''), admin_decision_note),
-			    updated_at = NOW()
-			WHERE id = $1
+			INSERT INTO registration_reviews (registration_id, payment_unlocked, payment_due_at, admin_decision_note)
+			VALUES ($1, FALSE, NULL, NULLIF($2, ''))
+			ON CONFLICT (registration_id) DO UPDATE SET
+				payment_unlocked = FALSE,
+				payment_due_at = NULL,
+				admin_decision_note = COALESCE(NULLIF($2, ''), registration_reviews.admin_decision_note),
+				updated_at = NOW()
 		`, regID, note)
 		if historyReason == "" {
 			historyReason = "Moved to waitlist by admin"
 		}
 	case "reject":
 		toStatus = "REJECTED"
+		if _, err = tx.Exec(ctx, `
+			UPDATE registrations SET registration_status = 'REJECTED', updated_at = NOW() WHERE id = $1
+		`, regID); err != nil {
+			return nil, err
+		}
 		_, err = tx.Exec(ctx, `
-			UPDATE registrations
-			SET payment_unlocked = FALSE,
-			    payment_due_at = NULL,
-			    registration_status = 'REJECTED',
-			    admin_decision_note = COALESCE(NULLIF($2, ''), admin_decision_note),
-			    updated_at = NOW()
-			WHERE id = $1
+			INSERT INTO registration_reviews (registration_id, payment_unlocked, payment_due_at, admin_decision_note)
+			VALUES ($1, FALSE, NULL, NULLIF($2, ''))
+			ON CONFLICT (registration_id) DO UPDATE SET
+				payment_unlocked = FALSE,
+				payment_due_at = NULL,
+				admin_decision_note = COALESCE(NULLIF($2, ''), registration_reviews.admin_decision_note),
+				updated_at = NOW()
 		`, regID, note)
 		if historyReason == "" {
 			historyReason = "Application rejected by admin"
 		}
 	case "request_willingness":
 		_, err = tx.Exec(ctx, `
-			UPDATE registrations
-			SET willingness_requested_at = NOW(),
-			    admin_decision_note = COALESCE(NULLIF($2, ''), admin_decision_note),
-			    updated_at = NOW()
-			WHERE id = $1
+			INSERT INTO registration_reviews (registration_id, willingness_requested_at, admin_decision_note)
+			VALUES ($1, NOW(), NULLIF($2, ''))
+			ON CONFLICT (registration_id) DO UPDATE SET
+				willingness_requested_at = NOW(),
+				admin_decision_note = COALESCE(NULLIF($2, ''), registration_reviews.admin_decision_note),
+				updated_at = NOW()
 		`, regID, note)
 	}
 	if err != nil {

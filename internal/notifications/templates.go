@@ -29,7 +29,7 @@ func renderTemplate(key TemplateKey, name string, vars map[string]string, fronte
 		otp := get("otp", "******")
 		ttl := get("ttl_minutes", "10")
 		subject = "Your PMRG Code for Society Verification Code"
-		textBody = fmt.Sprintf("Hello %s,\n\nYour one-time verification code is: %s\n\nThis code expires in %s minutes and can only be used once.\n\nIf you did not request this code, please ignore this message.\n\nâ€” PMRG Solutions", name, otp, ttl)
+		textBody = fmt.Sprintf("Hello %s,\n\nYour one-time verification code is: %s\n\nThis code expires in %s minutes and can only be used once.\n\nIf you did not request this code, please ignore this message.\n\n— PMRG Solutions", name, otp, ttl)
 		badge = "SECURITY VERIFICATION"
 		badgeColor = "#00D4FF"
 		heading = "Verify Your Email Address"
@@ -43,8 +43,8 @@ func renderTemplate(key TemplateKey, name string, vars map[string]string, fronte
 			esc(name), esc(otp), esc(ttl))
 
 	case TplRegistrationStarted:
-		subject = "Draft Saved â€” PMRG Code for Society Challenge"
-		textBody = fmt.Sprintf("Hello %s,\n\nYour registration draft for PMRG Code for Society Challenge has been saved. Resume at %s/register\n\nâ€” PMRG Solutions", name, baseURL)
+		subject = "Draft Saved — PMRG Code for Society Challenge"
+		textBody = fmt.Sprintf("Hello %s,\n\nYour registration draft for PMRG Code for Society Challenge has been saved. Resume at %s/register\n\n— PMRG Solutions", name, baseURL)
 		badge = "DRAFT SAVED"
 		badgeColor = "#00D4FF"
 		heading = "Your Registration Draft Is Saved"
@@ -58,18 +58,25 @@ func renderTemplate(key TemplateKey, name string, vars map[string]string, fronte
 		amt := get("amount", "0")
 		ord := get("order_id", "-")
 		tx := get("transaction_id", "-")
-		subject = "Payment Verified â€” PMRG Code for Society Challenge"
-		textBody = fmt.Sprintf("Hello %s,\n\nYour payment of â‚¹%s (Order: %s, Ref: %s) has been verified.\n\nâ€” PMRG Solutions", name, amt, ord, tx)
+		regCode := get("registration_code", "-")
+		chTitle := get("challenge_title", "Selected Challenge Track")
+		stage := get("payment_stage", "Registration Fee")
+		subject = fmt.Sprintf("Payment Verified (%s) — PMRG Code for Society Challenge", chTitle)
+		textBody = fmt.Sprintf("Hello %s,\n\nYour %s payment of ₹%s for \"%s\" (Ref: %s, Order: %s, Tx: %s) has been verified.\n\n— PMRG Solutions", name, stage, amt, chTitle, regCode, ord, tx)
 		badge = "PAYMENT VERIFIED"
 		badgeColor = "#10B981"
 		heading = "Payment Received Successfully"
 		bodyHTML = fmt.Sprintf(`
 			<p style="margin:0 0 16px;color:#AAB4C8;font-size:15px;line-height:1.6;">Hello <strong style="color:#FFFFFF;">%s</strong>,</p>
-			<p style="margin:0 0 18px;color:#AAB4C8;font-size:15px;line-height:1.6;">Your registration payment has been verified.</p>
+			<p style="margin:0 0 18px;color:#AAB4C8;font-size:15px;line-height:1.6;">Your payment for <strong style="color:#FFFFFF;">%s</strong> has been verified.</p>
 			%s`,
 			esc(name),
+			esc(chTitle),
 			renderKVTable([][2]string{
-				{"Amount Paid", "â‚¹" + esc(amt)},
+				{"Challenge Track", esc(chTitle)},
+				{"Registration ID", esc(regCode)},
+				{"Payment Stage", esc(stage)},
+				{"Amount Paid", "&#8377;" + esc(amt)},
 				{"Order ID", esc(ord)},
 				{"Transaction Ref", esc(tx)},
 			}))
@@ -81,8 +88,8 @@ func renderTemplate(key TemplateKey, name string, vars map[string]string, fronte
 		chTitle := get("challenge_title", "-")
 		regType := strings.ToUpper(get("registration_type", "-"))
 		amt := get("amount", "0")
-		subject = fmt.Sprintf("Registration Confirmed (%s) â€” PMRG Code for Society Challenge", regCode)
-		textBody = fmt.Sprintf("Hello %s,\n\nYour registration is confirmed!\n\nRegistration ID: %s\nChallenge: %s\nRegistration Type: %s\nAmount Paid: â‚¹%s\n\nDownload your confirmation PDF at %s/dashboard\n\nâ€” PMRG Solutions",
+		subject = fmt.Sprintf("Registration Confirmed (%s) — PMRG Code for Society Challenge", regCode)
+		textBody = fmt.Sprintf("Hello %s,\n\nYour registration is confirmed!\n\nRegistration ID: %s\nChallenge: %s\nRegistration Type: %s\nAmount Paid: ₹%s\n\nDownload your confirmation PDF at %s/dashboard\n\n— PMRG Solutions",
 			name, regCode, chTitle, regType, amt, baseURL)
 		badge = "REGISTRATION CONFIRMED"
 		badgeColor = "#10B981"
@@ -97,43 +104,63 @@ func renderTemplate(key TemplateKey, name string, vars map[string]string, fronte
 				{"Registration ID", esc(regCode)},
 				{"Selected Track", esc(chTitle)},
 				{"Participation Tier", esc(regType)},
-				{"Amount Paid", "â‚¹" + esc(amt)},
+				{"Amount Paid", "&#8377;" + esc(amt)},
 			}))
 		ctaLabel = "View Dashboard & Download PDF"
 		ctaURL = baseURL + "/dashboard"
 
 	case TplPaymentFailed:
 		ord := get("order_id", "-")
-		subject = "Payment Failed â€” PMRG Code for Society Challenge"
-		textBody = fmt.Sprintf("Hello %s,\n\nYour payment attempt (Order: %s) did not succeed. Your registration draft is preserved and you can retry at %s/dashboard\n\nâ€” PMRG Solutions", name, ord, baseURL)
+		regCode := get("registration_code", "-")
+		chTitle := get("challenge_title", "Selected Challenge Track")
+		stage := get("payment_stage", "Registration Fee")
+		subject = fmt.Sprintf("Payment Failed (%s) — PMRG Code for Society Challenge", chTitle)
+		textBody = fmt.Sprintf("Hello %s,\n\nYour %s attempt for \"%s\" (Ref: %s, Order: %s) did not succeed. Your registration draft is preserved and you can retry at %s/dashboard\n\n— PMRG Solutions", name, stage, chTitle, regCode, ord, baseURL)
 		badge = "PAYMENT FAILED"
 		badgeColor = "#EF4444"
 		heading = "Payment Attempt Unsuccessful"
 		bodyHTML = fmt.Sprintf(`
 			<p style="margin:0 0 16px;color:#AAB4C8;font-size:15px;line-height:1.6;">Hello <strong style="color:#FFFFFF;">%s</strong>,</p>
-			<p style="margin:0 0 18px;color:#AAB4C8;font-size:15px;line-height:1.6;">Your payment attempt for order <strong style="color:#FFFFFF;">%s</strong> did not complete. Your registration details are safely preservedâ€”you can retry payment anytime.</p>`,
-			esc(name), esc(ord))
+			<p style="margin:0 0 18px;color:#AAB4C8;font-size:15px;line-height:1.6;">Your payment attempt did not complete. Your registration details for <strong style="color:#FFFFFF;">%s</strong> are safely preserved&mdash;you can retry payment anytime.</p>
+			%s`,
+			esc(name), esc(chTitle),
+			renderKVTable([][2]string{
+				{"Challenge Track", esc(chTitle)},
+				{"Registration ID", esc(regCode)},
+				{"Payment Stage", esc(stage)},
+				{"Order ID", esc(ord)},
+			}))
 		ctaLabel = "Retry Payment"
 		ctaURL = baseURL + "/dashboard"
 
 	case TplPaymentPending:
 		ord := get("order_id", "-")
-		subject = "Payment Pending Confirmation â€” PMRG Code for Society Challenge"
-		textBody = fmt.Sprintf("Hello %s,\n\nYour payment (Order: %s) is currently pending confirmation. Check status at %s/dashboard\n\nâ€” PMRG Solutions", name, ord, baseURL)
+		regCode := get("registration_code", "-")
+		chTitle := get("challenge_title", "Selected Challenge Track")
+		stage := get("payment_stage", "Registration Fee")
+		subject = fmt.Sprintf("Payment Pending Confirmation (%s) — PMRG Code for Society Challenge", chTitle)
+		textBody = fmt.Sprintf("Hello %s,\n\nYour %s payment for \"%s\" (Ref: %s, Order: %s) is currently pending confirmation. Check status at %s/dashboard\n\n— PMRG Solutions", name, stage, chTitle, regCode, ord, baseURL)
 		badge = "PAYMENT PENDING"
 		badgeColor = "#F59E0B"
 		heading = "Payment Awaiting Confirmation"
 		bodyHTML = fmt.Sprintf(`
 			<p style="margin:0 0 16px;color:#AAB4C8;font-size:15px;line-height:1.6;">Hello <strong style="color:#FFFFFF;">%s</strong>,</p>
-			<p style="margin:0 0 18px;color:#AAB4C8;font-size:15px;line-height:1.6;">Your payment for order <strong style="color:#FFFFFF;">%s</strong> is currently awaiting confirmation from the bank/gateway. Please check your dashboard before initiating another attempt.</p>`,
-			esc(name), esc(ord))
+			<p style="margin:0 0 18px;color:#AAB4C8;font-size:15px;line-height:1.6;">Your payment for <strong style="color:#FFFFFF;">%s</strong> is currently awaiting confirmation from the bank/gateway. Please check your dashboard before initiating another attempt.</p>
+			%s`,
+			esc(name), esc(chTitle),
+			renderKVTable([][2]string{
+				{"Challenge Track", esc(chTitle)},
+				{"Registration ID", esc(regCode)},
+				{"Payment Stage", esc(stage)},
+				{"Order ID", esc(ord)},
+			}))
 		ctaLabel = "Check Payment Status"
 		ctaURL = baseURL + "/dashboard"
 
 	case TplPaymentRetry:
 		ord := get("order_id", "-")
-		subject = "Payment Retry Initiated â€” PMRG Code for Society Challenge"
-		textBody = fmt.Sprintf("Hello %s,\n\nA new payment attempt (Order: %s) has been initiated for your registration.\n\nâ€” PMRG Solutions", name, ord)
+		subject = "Payment Retry Initiated — PMRG Code for Society Challenge"
+		textBody = fmt.Sprintf("Hello %s,\n\nA new payment attempt (Order: %s) has been initiated for your registration.\n\n— PMRG Solutions", name, ord)
 		badge = "PAYMENT RETRY"
 		badgeColor = "#00D4FF"
 		heading = "New Payment Attempt Initiated"
@@ -146,7 +173,7 @@ func renderTemplate(key TemplateKey, name string, vars map[string]string, fronte
 
 	case TplRegistrationReminder:
 		subject = "Complete Your PMRG Code for Society Challenge Registration"
-		textBody = fmt.Sprintf("Hello %s,\n\nYou have an incomplete registration draft. Resume at %s/register before it expires.\n\nâ€” PMRG Solutions", name, baseURL)
+		textBody = fmt.Sprintf("Hello %s,\n\nYou have an incomplete registration draft. Resume at %s/register before it expires.\n\n— PMRG Solutions", name, baseURL)
 		badge = "ACTION REMINDER"
 		badgeColor = "#F59E0B"
 		heading = "Complete Your Registration"
@@ -158,8 +185,8 @@ func renderTemplate(key TemplateKey, name string, vars map[string]string, fronte
 
 	case TplRound1Reminder:
 		msg := get("message", "This is a reminder regarding your Round 1 one-page problem pitch deliverable.")
-		subject = "Round 1 Proposal Reminder â€” PMRG Code for Society Challenge"
-		textBody = fmt.Sprintf("Hello %s,\n\n%s\n\nâ€” PMRG Solutions", name, msg)
+		subject = "Round 1 Proposal Reminder — PMRG Code for Society Challenge"
+		textBody = fmt.Sprintf("Hello %s,\n\n%s\n\n— PMRG Solutions", name, msg)
 		badge = "ROUND 1 REMINDER"
 		badgeColor = "#00D4FF"
 		heading = "Round 1 Problem Pitch Deliverable"
@@ -171,8 +198,8 @@ func renderTemplate(key TemplateKey, name string, vars map[string]string, fronte
 
 	case TplShortlistingAnnouncement:
 		msg := get("message", "Check your Participant Dashboard for Round 2 shortlisting status.")
-		subject = "Shortlisting Update â€” PMRG Code for Society Challenge"
-		textBody = fmt.Sprintf("Hello %s,\n\n%s\n\nâ€” PMRG Solutions", name, msg)
+		subject = "Shortlisting Update — PMRG Code for Society Challenge"
+		textBody = fmt.Sprintf("Hello %s,\n\n%s\n\n— PMRG Solutions", name, msg)
 		badge = "SHORTLISTING UPDATE"
 		badgeColor = "#8B5CF6"
 		heading = "Round 2 Shortlisting Update"
@@ -220,7 +247,7 @@ func renderTemplate(key TemplateKey, name string, vars map[string]string, fronte
 		bodyHTML = fmt.Sprintf(`
 			<p style="margin:0 0 16px;color:#AAB4C8;font-size:15px;line-height:1.6;">Hello <strong style="color:#FFFFFF;">%s</strong>,</p>
 			<p style="margin:0 0 16px;color:#AAB4C8;font-size:15px;line-height:1.6;">Your application for <strong style="color:#FFFFFF;">%s</strong> (<strong style="color:#00D4FF;">%s</strong>) is submitted and under review.</p>
-			<p style="margin:0 0 12px;color:#AAB4C8;font-size:14px;">Please visit your Dashboard to confirm your fee readiness (₹%s) and track organiser approval updates.</p>`, esc(name), esc(ch), esc(code), esc(fee))
+			<p style="margin:0 0 12px;color:#AAB4C8;font-size:14px;">Please visit your Dashboard to confirm your fee readiness (&#8377;%s) and track organiser approval updates.</p>`, esc(name), esc(ch), esc(code), esc(fee))
 		ctaLabel = "Track Application in Dashboard"
 		ctaURL = baseURL + "/dashboard"
 
@@ -243,12 +270,12 @@ func renderTemplate(key TemplateKey, name string, vars map[string]string, fronte
 		heading = "Confirm Your Cohort Seat Priority"
 		bodyHTML = fmt.Sprintf(`
 			<p style="margin:0 0 16px;color:#AAB4C8;font-size:15px;line-height:1.6;">Hello <strong style="color:#FFFFFF;">%s</strong>,</p>
-			<p style="margin:0 0 14px;color:#AAB4C8;font-size:15px;line-height:1.6;">Your application <strong style="color:#FFFFFF;">%s</strong> passed initial screening for our upcoming cohort! The Round 1 participation fee is <strong style="color:#00D4FF;">₹%s</strong> (inclusive of GST)%s.</p>
+			<p style="margin:0 0 14px;color:#AAB4C8;font-size:15px;line-height:1.6;">Your application <strong style="color:#FFFFFF;">%s</strong> passed initial screening for our upcoming cohort! The Round 1 participation fee is <strong style="color:#00D4FF;">&#8377;%s</strong> (inclusive of GST)%s.</p>
 			<p style="margin:0 0 14px;color:#AAB4C8;font-size:14px;">Log into your Dashboard and click <strong>Confirm Seat Priority</strong> so your squad is unlocked in this batch ahead of the waitlist.</p>
 			%s`, esc(name), esc(code), esc(fee),
 			func() string {
 				if selFee != "0" && selFee != "" {
-					return fmt.Sprintf(" (+ ₹%s only if shortlisted for Round 2)", esc(selFee))
+					return fmt.Sprintf(" (+ &#8377;%s only if shortlisted for Round 2)", esc(selFee))
 				}
 				return ""
 			}(),
@@ -273,7 +300,7 @@ func renderTemplate(key TemplateKey, name string, vars map[string]string, fronte
 		heading = "Your Payment Pass Is Now Active"
 		bodyHTML = fmt.Sprintf(`
 			<p style="margin:0 0 16px;color:#AAB4C8;font-size:15px;line-height:1.6;">Hello <strong style="color:#FFFFFF;">%s</strong>,</p>
-			<p style="margin:0 0 14px;color:#AAB4C8;font-size:15px;line-height:1.6;">Your application <strong style="color:#00D4FF;">%s</strong> has been approved for payment. Complete <strong style="color:#FFFFFF;">₹%s</strong> before <strong style="color:#FFFFFF;">%s</strong> to confirm your seat and unlock Round 1.</p>
+			<p style="margin:0 0 14px;color:#AAB4C8;font-size:15px;line-height:1.6;">Your application <strong style="color:#00D4FF;">%s</strong> has been approved for payment. Complete <strong style="color:#FFFFFF;">&#8377;%s</strong> before <strong style="color:#FFFFFF;">%s</strong> to confirm your seat and unlock Round 1.</p>
 			%s`, esc(name), esc(code), esc(fee), esc(due),
 			func() string {
 				if note == "" {
@@ -286,15 +313,20 @@ func renderTemplate(key TemplateKey, name string, vars map[string]string, fronte
 
 	case TplPaymentExpired:
 		code := get("registration_code", "-")
+		chTitle := get("challenge_title", "")
 		reason := get("reason", "The payment window expired before payment was completed (or was placed on hold).")
+		chPart := ""
+		if chTitle != "" {
+			chPart = fmt.Sprintf(" (%s)", chTitle)
+		}
 		subject = fmt.Sprintf("Payment Window Closed (%s) - All-India Innovation Code Challenge", code)
-		textBody = fmt.Sprintf("Hello %s,\n\nUpdate regarding registration %s: %s\n\nIf you need assistance or a deadline extension, contact us at %s/contact\n\n- PMRG Solutions", name, code, reason, baseURL)
+		textBody = fmt.Sprintf("Hello %s,\n\nUpdate regarding registration %s%s: %s\n\nIf you need assistance or a deadline extension, contact us at %s/contact\n\n- PMRG Solutions", name, code, chPart, reason, baseURL)
 		badge = "PAYMENT STATUS UPDATE"
 		badgeColor = "#F59E0B"
 		heading = "Payment Window Closed"
 		bodyHTML = fmt.Sprintf(`
 			<p style="margin:0 0 16px;color:#AAB4C8;font-size:15px;line-height:1.6;">Hello <strong style="color:#FFFFFF;">%s</strong>,</p>
-			<p style="margin:0 0 14px;color:#AAB4C8;font-size:15px;line-height:1.6;">For registration <strong style="color:#FFFFFF;">%s</strong>: %s</p>`, esc(name), esc(code), esc(reason))
+			<p style="margin:0 0 14px;color:#AAB4C8;font-size:15px;line-height:1.6;">For registration <strong style="color:#FFFFFF;">%s%s</strong>: %s</p>`, esc(name), esc(code), esc(chPart), esc(reason))
 		ctaLabel = "Contact Support"
 		ctaURL = baseURL + "/contact"
 
@@ -354,7 +386,7 @@ func renderTemplate(key TemplateKey, name string, vars map[string]string, fronte
 		heading = "Your Application Is on the Waitlist"
 		bodyHTML = fmt.Sprintf(`
 			<p style="margin:0 0 16px;color:#AAB4C8;font-size:15px;line-height:1.6;">Hello <strong style="color:#FFFFFF;">%s</strong>,</p>
-			<p style="margin:0 0 14px;color:#AAB4C8;font-size:15px;line-height:1.6;">Your registration <strong style="color:#00D4FF;">%s</strong> has been placed on our <strong style="color:#FFFFFF;">Priority Waitlist</strong>. No payment is due while waitlisted—we will notify you promptly if a cohort seat opens.</p>
+			<p style="margin:0 0 14px;color:#AAB4C8;font-size:15px;line-height:1.6;">Your registration <strong style="color:#00D4FF;">%s</strong> has been placed on our <strong style="color:#FFFFFF;">Priority Waitlist</strong>. No payment is due while waitlisted&mdash;we will notify you promptly if a cohort seat opens.</p>
 			%s`, esc(name), esc(code),
 			func() string {
 				if note == "" {
@@ -375,7 +407,7 @@ func renderTemplate(key TemplateKey, name string, vars map[string]string, fronte
 		heading = "Application Not Selected This Cohort"
 		bodyHTML = fmt.Sprintf(`
 			<p style="margin:0 0 16px;color:#AAB4C8;font-size:15px;line-height:1.6;">Hello <strong style="color:#FFFFFF;">%s</strong>,</p>
-			<p style="margin:0 0 14px;color:#AAB4C8;font-size:15px;line-height:1.6;">Thank you for submitting application <strong style="color:#FFFFFF;">%s</strong>. After screening this cohort's initial submissions, your entry was not selected to advance to payment. <strong style="color:#FFFFFF;">₹0 was charged</strong> and no fee is due.</p>
+			<p style="margin:0 0 14px;color:#AAB4C8;font-size:15px;line-height:1.6;">Thank you for submitting application <strong style="color:#FFFFFF;">%s</strong>. After screening this cohort's initial submissions, your entry was not selected to advance to payment. <strong style="color:#FFFFFF;">&#8377;0 was charged</strong> and no fee is due.</p>
 			%s`, esc(name), esc(code),
 			func() string {
 				if note == "" {
@@ -462,7 +494,7 @@ func renderTemplate(key TemplateKey, name string, vars map[string]string, fronte
 			baseURL)
 		badge = "OFFICIAL WINNER"
 		badgeColor = "#10B981"
-		heading = "Congratulations — Challenge Winner!"
+		heading = "Congratulations &mdash; Challenge Winner!"
 		bodyHTML = fmt.Sprintf(`
 			<p style="margin:0 0 16px;color:#AAB4C8;font-size:15px;line-height:1.6;">Hello <strong style="color:#FFFFFF;">%s</strong>,</p>
 			<p style="margin:0 0 14px;color:#AAB4C8;font-size:15px;line-height:1.6;">Congratulations! Entry <strong style="color:#00D4FF;">%s</strong> has been selected as an <strong style="color:#10B981;">Official Winner</strong> for <strong style="color:#FFFFFF;">%s</strong>.</p>
@@ -489,7 +521,7 @@ func renderTemplate(key TemplateKey, name string, vars map[string]string, fronte
 		title := get("title", "PMRG Code for Society Challenge")
 		msg := get("message", "")
 		subject = fmt.Sprintf("Event Announcement: %s", title)
-		textBody = fmt.Sprintf("Hello %s,\n\n%s\n\nâ€” PMRG Solutions", name, msg)
+		textBody = fmt.Sprintf("Hello %s,\n\n%s\n\n— PMRG Solutions", name, msg)
 		badge = "OFFICIAL ANNOUNCEMENT"
 		badgeColor = "#0070FF"
 		heading = esc(title)
@@ -518,7 +550,7 @@ func renderTemplate(key TemplateKey, name string, vars map[string]string, fronte
         <table role="presentation" width="100%%" cellspacing="0" cellpadding="0" style="max-width:600px;background-color:#0E162B;border:1px solid rgba(170,180,200,0.18);border-radius:18px;overflow:hidden;">
           <tr>
             <td style="padding:24px 28px;background:linear-gradient(135deg,rgba(0,112,255,0.22) 0%%,rgba(0,212,255,0.12) 100%%);border-bottom:1px solid rgba(170,180,200,0.14);">
-              <p style="margin:0;font-size:11px;font-weight:700;letter-spacing:2px;color:#00D4FF;text-transform:uppercase;">PMRG SOLUTIONS â€¢ ALL-INDIA INNOVATION CHALLENGE</p>
+              <p style="margin:0;font-size:11px;font-weight:700;letter-spacing:2px;color:#00D4FF;text-transform:uppercase;">PMRG SOLUTIONS &bull; ALL-INDIA INNOVATION CHALLENGE</p>
               <p style="margin:6px 0 0;font-size:20px;font-weight:800;color:#FFFFFF;">PMRG Code for Society</p>
             </td>
           </tr>
@@ -532,7 +564,7 @@ func renderTemplate(key TemplateKey, name string, vars map[string]string, fronte
           </tr>
           <tr>
             <td style="padding:18px 28px;background-color:#080D1B;border-top:1px solid rgba(170,180,200,0.12);font-size:12px;color:#7B88A3;line-height:1.5;">
-              PMRG Code for Society Challenge â€¢ Organised by PMRG Solutions<br>
+              PMRG Code for Society Challenge &bull; Organised by PMRG Solutions<br>
               30 Days. Real Problems. Meaningful Innovation.
             </td>
           </tr>

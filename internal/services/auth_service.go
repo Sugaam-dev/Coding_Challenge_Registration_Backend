@@ -168,30 +168,19 @@ func (s *AuthService) sendParticipantOTPInternal(ctx context.Context, rawEmail, 
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	// Preserve any pending password registration across Resend OTP if pending == nil.
-	var pendHash, pendName, pendPhone *string
-	if pending != nil {
-		if pending.PasswordHash != "" {
-			h := pending.PasswordHash
-			pendHash = &h
-		}
-		if pending.FullName != "" {
-			n := pending.FullName
-			pendName = &n
-		}
-		if pending.Phone != "" {
-			p := pending.Phone
-			pendPhone = &p
-		}
-	} else {
-		var prevHash, prevName, prevPhone *string
-		if errPrev := tx.QueryRow(ctx, `
-			SELECT pending_password_hash, pending_full_name, pending_phone
-			FROM otp_verifications
-			WHERE LOWER(email) = $1 AND purpose = 'participant_login' AND consumed_at IS NULL
-			ORDER BY created_at DESC LIMIT 1
-		`, email).Scan(&prevHash, &prevName, &prevPhone); errPrev == nil {
-			pendHash, pendName, pendPhone = prevHash, prevName, prevPhone
+	// Persist pending pre-verification signup details in normalized pending_signups table.
+	if pending != nil && pending.PasswordHash != "" {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO pending_signups (email, full_name, phone, password_hash, expires_at)
+			VALUES ($1, $2, $3, $4, $5)
+			ON CONFLICT (email) DO UPDATE SET
+				full_name = EXCLUDED.full_name,
+				phone = EXCLUDED.phone,
+				password_hash = EXCLUDED.password_hash,
+				expires_at = EXCLUDED.expires_at,
+				updated_at = NOW()
+		`, email, pending.FullName, pending.Phone, pending.PasswordHash, expiresAt); err != nil {
+			return nil, err
 		}
 	}
 
@@ -206,9 +195,9 @@ func (s *AuthService) sendParticipantOTPInternal(ctx context.Context, rawEmail, 
 	}
 
 	_, err = tx.Exec(ctx, `
-		INSERT INTO otp_verifications (email, purpose, otp_hash, max_attempts, expires_at, ip_address, pending_password_hash, pending_full_name, pending_phone)
-		VALUES ($1, 'participant_login', $2, $3, $4, $5, $6, $7, $8)
-	`, email, otpHash, s.cfg.OTPMaxAttempts, expiresAt, ip, pendHash, pendName, pendPhone)
+		INSERT INTO otp_verifications (email, purpose, otp_hash, max_attempts, expires_at, ip_address)
+		VALUES ($1, 'participant_login', $2, $3, $4, $5)
+	`, email, otpHash, s.cfg.OTPMaxAttempts, expiresAt, ip)
 	if err != nil {
 		return nil, err
 	}
@@ -257,15 +246,14 @@ func (s *AuthService) VerifyParticipantOTP(ctx context.Context, rawEmail, otpCod
 	var expectedHash string
 	var attempts, maxAttempts int
 	var expiresAt time.Time
-	var dbPendHash, dbPendName, dbPendPhone *string
 	err = tx.QueryRow(ctx, `
-		SELECT id, otp_hash, attempts, max_attempts, expires_at, pending_password_hash, pending_full_name, pending_phone
+		SELECT id, otp_hash, attempts, max_attempts, expires_at
 		FROM otp_verifications
 		WHERE LOWER(email) = $1 AND purpose = 'participant_login' AND consumed_at IS NULL
 		ORDER BY created_at DESC
 		LIMIT 1
 		FOR UPDATE
-	`, email).Scan(&otpID, &expectedHash, &attempts, &maxAttempts, &expiresAt, &dbPendHash, &dbPendName, &dbPendPhone)
+	`, email).Scan(&otpID, &expectedHash, &attempts, &maxAttempts, &expiresAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, nil, ErrOTPInvalid
@@ -303,17 +291,21 @@ func (s *AuthService) VerifyParticipantOTP(ctx context.Context, rawEmail, otpCod
 		return nil, nil, err
 	}
 
-	var pendingPasswordHash string
+	var pendingPasswordHash, dbPendName, dbPendPhone string
+	if pErr := tx.QueryRow(ctx, `
+		DELETE FROM pending_signups
+		WHERE email = $1 AND expires_at > NOW()
+		RETURNING password_hash, full_name, phone
+	`, email).Scan(&pendingPasswordHash, &dbPendName, &dbPendPhone); pErr != nil && !errors.Is(pErr, pgx.ErrNoRows) {
+		return nil, nil, pErr
+	}
 	effName := strings.TrimSpace(fullName)
 	effPhone := strings.TrimSpace(phone)
-	if dbPendHash != nil && *dbPendHash != "" {
-		pendingPasswordHash = *dbPendHash
+	if effName == "" && dbPendName != "" {
+		effName = dbPendName
 	}
-	if effName == "" && dbPendName != nil {
-		effName = *dbPendName
-	}
-	if effPhone == "" && dbPendPhone != nil {
-		effPhone = *dbPendPhone
+	if effPhone == "" && dbPendPhone != "" {
+		effPhone = dbPendPhone
 	}
 	if pendingPasswordHash == "" {
 		if rawPending, ok, cacheErr := s.cache.Get(ctx, "pending_reg:"+email); cacheErr == nil && ok && rawPending != "" {

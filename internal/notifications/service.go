@@ -3,9 +3,11 @@
 import (
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"mime"
 	"net"
 	"net/smtp"
 	"strings"
@@ -524,13 +526,28 @@ func (s *Service) sendSMTPWithTimeout(to, subject, textBody, htmlBody string, ti
 		return fmt.Errorf("smtp data: %w", err)
 	}
 	boundary := "PMRG-" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	encodeBase64Body := func(s string) string {
+		raw := base64.StdEncoding.EncodeToString([]byte(s))
+		var sb strings.Builder
+		for i := 0; i < len(raw); i += 76 {
+			end := i + 76
+			if end > len(raw) {
+				end = len(raw)
+			}
+			sb.WriteString(raw[i:end])
+			sb.WriteString("\r\n")
+		}
+		return sb.String()
+	}
+	encodedFromName := mime.QEncoding.Encode("UTF-8", s.cfg.SMTPFromName)
+	encodedSubject := mime.QEncoding.Encode("UTF-8", subject)
 	msg := fmt.Sprintf(
 		"From: %s <%s>\r\nTo: %s\r\nSubject: %s\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=%q\r\n\r\n"+
-			"--%s\r\nContent-Type: text/plain; charset=\"utf-8\"\r\n\r\n%s\r\n\r\n"+
-			"--%s\r\nContent-Type: text/html; charset=\"utf-8\"\r\n\r\n%s\r\n\r\n--%s--\r\n",
-		s.cfg.SMTPFromName, s.cfg.SMTPFromEmail, to, subject, boundary,
-		boundary, textBody,
-		boundary, htmlBody,
+			"--%s\r\nContent-Type: text/plain; charset=\"utf-8\"\r\nContent-Transfer-Encoding: base64\r\n\r\n%s\r\n"+
+			"--%s\r\nContent-Type: text/html; charset=\"utf-8\"\r\nContent-Transfer-Encoding: base64\r\n\r\n%s\r\n--%s--\r\n",
+		encodedFromName, s.cfg.SMTPFromEmail, to, encodedSubject, boundary,
+		boundary, encodeBase64Body(textBody),
+		boundary, encodeBase64Body(htmlBody),
 		boundary,
 	)
 	if _, err := w.Write([]byte(msg)); err != nil {

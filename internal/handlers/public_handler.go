@@ -146,3 +146,14 @@ func (h *PublicHandler) SubmitContact(w http.ResponseWriter, r *http.Request) {
 	}
 	httputil.JSON(w, http.StatusCreated, map[string]string{"message": "Your message has been recorded for PMRG Solutions."})
 }
+
+func (h *PublicHandler) ListCustomInstitutions(w http.ResponseWriter, r *http.Request) {
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	state := strings.TrimSpace(r.URL.Query().Get("state"))
+	items, err := h.eventSvc.ListCustomInstitutions(r.Context(), q, state, 50)
+	if err != nil {
+		httputil.Error(w, http.StatusInternalServerError, "INSTITUTION_FETCH_ERROR", "Failed to load institutions.")
+		return
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"institutions": items})
+}

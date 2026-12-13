@@ -49,11 +49,11 @@ Authoritative Go REST API backend for the **All-India Innovation Code Challenge*
 │   ├── payments/                  # Provider interface (Dummy & Cashfree)
 │   ├── routes/                    # Chi router & RBAC route groups (/api/v1)
 │   └── services/                  # Business logic, account management, GST calculator, PDF Tax Invoice generator (+ assets/)
-├── migrations/                    # Embedded PostgreSQL SQL migrations (001 through 012)
+├── migrations/                    # Embedded PostgreSQL SQL migrations (001 through 016)
 ├── tests/                         # Unit tests, k6 load script, and API integration test suite
 ├── .dockerignore                  # Excludes secrets, git metadata, and local binaries from Docker context
 ├── .env.example                   # Complete environment variable template
-├── docker-compose.yml             # Docker Compose setup (Redis for local dev; Backend + Redis for production)
+├── docker-compose.yml             # Docker Compose (Postgres + Redis for local dev; Backend + Redis for prod w/ Supabase)
 ├── Dockerfile                     # Multi-stage Alpine production image
 ├── go.mod / go.sum
 └── main.go                        # Server entrypoint, DI wiring, background expiry ticker, graceful shutdown
@@ -65,21 +65,20 @@ Authoritative Go REST API backend for the **All-India Innovation Code Challenge*
 
 ### Prerequisites
 - **Go 1.24+**
-- **PostgreSQL 16+** (managed/Supabase or local PostgreSQL)
-- **Docker Desktop / Docker Compose** (runs **Redis 7+** locally on `127.0.0.1:6379` and packages `backend` + `redis` for production)
+- **Docker Desktop / Docker Compose** (runs **PostgreSQL 16** on `127.0.0.1:5433` and **Redis 7** on `127.0.0.1:6379` for local development)
 
-### 1. Start Redis with Docker (Local Dev)
+### 1. Start PostgreSQL & Redis with Docker (Local Dev)
 ```powershell
-docker compose up -d redis
+docker compose up -d postgres redis
 ```
-This exposes Redis on `127.0.0.1:6379`, matching `REDIS_URL=redis://localhost:6379/0` in `.env`.
+This exposes PostgreSQL on `127.0.0.1:5433` (avoiding collisions with any host Postgres on `5432`) and Redis on `127.0.0.1:6379`, matching `DATABASE_URL` and `REDIS_URL` in `.env` / `.env.example`.
 
 ### 2. Configure Environment Variables
 ```powershell
 Copy-Item .env.example .env
 ```
 Key variables in `.env`:
-- **Database & Cache:** `DATABASE_URL`, `REDIS_URL=redis://localhost:6379/0` (backed by the Docker `redis` service above)
+- **Database & Cache:** `DATABASE_URL` (local Docker Postgres in dev, Supabase Session Pooler in production), `REDIS_URL=redis://localhost:6379/0` (backed by the Docker `redis` service above)
 - **CORS & Cookies:** `FRONTEND_URL=http://localhost:3000`, `ALLOWED_ORIGINS=http://localhost:3000`, `COOKIE_SECURE=false`, `COOKIE_SAMESITE=lax`
 - **Payments:** `PAYMENT_PROVIDER=dummy`, `ENABLE_DUMMY_PAYMENT_SIMULATION=true` (or `cashfree` credentials)
 - **Email:** `EMAIL_PROVIDER=console` in local dev, `EMAIL_PROVIDER=azure` (Microsoft Graph), or `EMAIL_PROVIDER=smtp` with Port `587` (`STARTTLS`) credentials (`SMTP_HOST`, `SMTP_PORT=587`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM_EMAIL`, `SMTP_FROM_NAME`)
@@ -87,7 +86,7 @@ Key variables in `.env`:
 - **Admin Bootstrap:** `BOOTSTRAP_ADMIN_EMAIL` (single or comma-separated), `BOOTSTRAP_ADMIN_PASSWORD`, `BOOTSTRAP_ADMIN_NAME`, or `BOOTSTRAP_ADMINS` (`email|password|name|role` comma-separated) — idempotently creates any missing `.env` admins on startup, and all active admins receive role-targeted alert emails (`super_admin`, `event_manager`, `finance_manager`).
 
 ### 3. Run Migrations & Server
-PostgreSQL migrations (`migrations/001..012`) run **automatically on server startup**:
+PostgreSQL migrations (`migrations/001..016`) run **automatically on server startup**:
 ```powershell
 go mod tidy
 go run .
@@ -112,7 +111,7 @@ go test -count=1 ./...
 3. Set `FRONTEND_URL=https://challenge.yourdomain.com`, `ALLOWED_ORIGINS=https://challenge.yourdomain.com`, `COOKIE_DOMAIN=.yourdomain.com`, `COOKIE_SECURE=true`, `COOKIE_SAMESITE=lax`.
 4. Configure `EMAIL_PROVIDER=azure` or `EMAIL_PROVIDER=smtp` using a transactional relay with verified domain **SPF/DKIM/DMARC** DNS records.
 5. Configure your real company `INVOICE_GSTIN`, `INVOICE_COMPANY_ADDRESS`, `INVOICE_SUPPLIER_STATE`, and `INVOICE_SAC_CODE` for compliant GST Tax Invoices.
-6. Launch both `redis` and `backend` in Docker behind Nginx TLS termination:
+6. Launch only `redis` and `backend` in Docker behind Nginx TLS termination (so production uses your Supabase `DATABASE_URL` instead of local Docker Postgres):
 ```bash
-docker compose up -d --build
+docker compose up -d --build backend redis
 ```

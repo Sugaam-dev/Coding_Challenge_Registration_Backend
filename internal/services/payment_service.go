@@ -92,6 +92,16 @@ func (s *PaymentService) saveIdempotency(ctx context.Context, key, scope, reqHas
 	`, key, scope, reqHash, status, string(b))
 }
 
+func scanPaymentRow(row pgx.Row) (models.Payment, error) {
+	var pay models.Payment
+	err := row.Scan(
+		&pay.ID, &pay.RegistrationID, &pay.OrderID, &pay.TransactionID, &pay.Amount, &pay.Currency,
+		&pay.Provider, &pay.PaymentStage, &pay.PaymentStatus, &pay.ProviderReference, &pay.ProviderSessionID,
+		&pay.FailureReason, &pay.VerifiedAt, &pay.CreatedAt, &pay.UpdatedAt,
+	)
+	return pay, err
+}
+
 func (s *PaymentService) CreateOrder(ctx context.Context, registrationID uuid.UUID, callerEmail, idempotencyKey, ip, ua string) (*models.Payment, error) {
 	reqHash := auth.HashToken(registrationID.String() + ":" + strings.ToLower(callerEmail))
 	if _, cachedBody, hit, err := s.checkIdempotency(ctx, idempotencyKey, "create_order", reqHash); err != nil {
@@ -107,6 +117,9 @@ func (s *PaymentService) CreateOrder(ctx context.Context, registrationID uuid.UU
 		_, _ = s.regSvc.ExpireOverduePaymentWindows(ctx)
 	}
 
+	providerName := s.provider.Name()
+
+	// Phase 1: Short transaction to validate eligibility, expire stale sessions, and reuse active order without holding locks over HTTP.
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -115,19 +128,24 @@ func (s *PaymentService) CreateOrder(ctx context.Context, registrationID uuid.UU
 
 	var leaderEmail, regStatus, payStatus, regCode, currency, selStatus string
 	var totalAmount, initialFee, selectionFee, initialPaid, selectionPaid int
+	var chSlug, chCode, chSector, chTitle string
 	var paymentUnlocked bool
 	var paymentDueAt *time.Time
 	err = tx.QueryRow(ctx, `
-		SELECT team_leader_email, registration_status, payment_status, registration_code,
-		       total_amount, initial_fee_inr, selection_fee_inr, initial_paid_amount, selection_paid_amount,
-		       selection_status, currency, payment_unlocked, payment_due_at
-		FROM registrations
-		WHERE id = $1
-		FOR UPDATE
+		SELECT r.team_leader_email, r.registration_status, r.payment_status, r.registration_code,
+		       r.total_amount, r.initial_fee_inr, r.selection_fee_inr, r.initial_paid_amount, r.selection_paid_amount,
+		       r.selection_status, r.currency, COALESCE(rr.payment_unlocked, FALSE), rr.payment_due_at,
+		       COALESCE(c.slug, ''), COALESCE(c.code, ''), COALESCE(c.sector, ''), COALESCE(c.title, '')
+		FROM registrations r
+		LEFT JOIN challenges c ON c.id = r.challenge_id
+		LEFT JOIN registration_reviews rr ON rr.registration_id = r.id
+		WHERE r.id = $1
+		FOR UPDATE OF r
 	`, registrationID).Scan(
 		&leaderEmail, &regStatus, &payStatus, &regCode,
 		&totalAmount, &initialFee, &selectionFee, &initialPaid, &selectionPaid,
 		&selStatus, &currency, &paymentUnlocked, &paymentDueAt,
+		&chSlug, &chCode, &chSector, &chTitle,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -162,8 +180,13 @@ func (s *PaymentService) CreateOrder(ctx context.Context, registrationID uuid.UU
 		if paymentDueAt != nil && paymentDueAt.Before(time.Now().UTC()) {
 			_, _ = tx.Exec(ctx, `
 				UPDATE registrations
-				SET registration_status = 'PAYMENT_EXPIRED', payment_unlocked = FALSE, updated_at = NOW()
+				SET registration_status = 'PAYMENT_EXPIRED', updated_at = NOW()
 				WHERE id = $1
+			`, registrationID)
+			_, _ = tx.Exec(ctx, `
+				UPDATE registration_reviews
+				SET payment_unlocked = FALSE, updated_at = NOW()
+				WHERE registration_id = $1
 			`, registrationID)
 			_, _ = tx.Exec(ctx, `
 				INSERT INTO registration_status_history (registration_id, from_status, to_status, changed_by_type, reason)
@@ -173,41 +196,41 @@ func (s *PaymentService) CreateOrder(ctx context.Context, registrationID uuid.UU
 			if s.notif != nil {
 				s.notif.SendTemplate(ctx, leaderEmail, leaderEmail, notifications.TplPaymentExpired, map[string]string{
 					"registration_code": regCode,
+					"challenge_title":   chTitle,
 				})
 			}
 			return nil, ErrPaymentWindowExpired
 		}
 	}
 
-	// Reconcile or block if a CREATED/PENDING payment already exists for this stage
-	var existingOrderID, existingStatus string
-	err = tx.QueryRow(ctx, `
-		SELECT order_id, payment_status
+	// Expire any stale CREATED orders from a switched provider, changed amount, or older than 25 minutes before checking active orders.
+	_, _ = tx.Exec(ctx, `
+		UPDATE payments
+		SET payment_status = 'EXPIRED',
+		    failure_reason = COALESCE(NULLIF(failure_reason, ''), 'Superseded or expired payment session'),
+		    updated_at = NOW()
+		WHERE registration_id = $1 AND payment_stage = $2 AND payment_status = 'CREATED'
+		  AND (provider <> $3 OR amount <> $4 OR created_at <= NOW() - INTERVAL '25 minutes')
+	`, registrationID, payStage, providerName, payableAmount)
+
+	existingPay, err := scanPaymentRow(tx.QueryRow(ctx, `
+		SELECT id, registration_id, order_id, COALESCE(transaction_id, ''), amount, currency,
+		       provider, COALESCE(payment_stage, 'INITIAL'), payment_status, COALESCE(provider_reference, ''), COALESCE(provider_session_id, ''),
+		       COALESCE(failure_reason, ''), verified_at, created_at, updated_at
 		FROM payments
-		WHERE registration_id = $1 AND payment_stage = $2 AND payment_status IN ('CREATED', 'PENDING')
+		WHERE registration_id = $1 AND payment_stage = $2 AND provider = $3 AND payment_status IN ('CREATED', 'PENDING')
 		ORDER BY created_at DESC
 		LIMIT 1
-	`, registrationID, payStage).Scan(&existingOrderID, &existingStatus)
+	`, registrationID, payStage, providerName))
+
+	pendingOrderID := ""
 	if err == nil {
-		if existingStatus == "PENDING" {
-			return nil, ErrPendingPaymentExists
-		}
-		// Reuse existing CREATED order if not paid yet instead of spawning duplicate orders
-		var existingPay models.Payment
-		err = tx.QueryRow(ctx, `
-			SELECT id, registration_id, order_id, COALESCE(transaction_id, ''), amount, currency,
-			       provider, payment_stage, payment_status, COALESCE(provider_reference, ''), COALESCE(provider_session_id, ''),
-			       COALESCE(failure_reason, ''), verified_at, created_at, updated_at
-			FROM payments WHERE order_id = $1
-		`, existingOrderID).Scan(
-			&existingPay.ID, &existingPay.RegistrationID, &existingPay.OrderID, &existingPay.TransactionID,
-			&existingPay.Amount, &existingPay.Currency, &existingPay.Provider, &existingPay.PaymentStage, &existingPay.PaymentStatus,
-			&existingPay.ProviderReference, &existingPay.ProviderSessionID, &existingPay.FailureReason,
-			&existingPay.VerifiedAt, &existingPay.CreatedAt, &existingPay.UpdatedAt,
-		)
-		if err == nil {
+		if existingPay.PaymentStatus == "CREATED" && existingPay.Amount == payableAmount {
 			_ = tx.Commit(ctx)
 			return &existingPay, nil
+		}
+		if existingPay.PaymentStatus == "PENDING" {
+			pendingOrderID = existingPay.OrderID
 		}
 	}
 
@@ -216,7 +239,52 @@ func (s *PaymentService) CreateOrder(ctx context.Context, registrationID uuid.UU
 		SELECT full_name, phone FROM participants WHERE registration_id = $1 AND is_team_leader = TRUE LIMIT 1
 	`, registrationID).Scan(&leaderName, &leaderPhone)
 
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+
+	// Reconcile pending order with gateway before blocking or creating a new order.
+	if pendingOrderID != "" {
+		if providerName != "cashfree" {
+			return nil, ErrPendingPaymentExists
+		}
+		statusRes, statusErr := s.provider.FetchOrderStatus(ctx, pendingOrderID)
+		if statusErr != nil {
+			return nil, ErrPendingPaymentExists
+		}
+		if statusRes.Status == "PENDING" {
+			// If no bank/UPI transaction has started yet, allow resuming the active Cashfree checkout session.
+			if statusRes.TransactionID == "" && existingPay.ProviderSessionID != "" && existingPay.Amount == payableAmount {
+				return &existingPay, nil
+			}
+			return nil, ErrPendingPaymentExists
+		}
+		if _, _, applyErr := s.applyPaymentStatusAtomic(ctx, pendingOrderID, statusRes.TransactionID, statusRes.ProviderReference, statusRes.Status, statusRes.FailureReason, statusRes.RawPayload, "reconcile_on_retry", statusRes.AmountINR, statusRes.Currency, ip, ua); applyErr != nil {
+			return nil, applyErr
+		}
+		if statusRes.Status == "SUCCESS" {
+			return nil, ErrAlreadyConfirmed
+		}
+	}
+
+	// Phase 2: External payment gateway HTTP call runs outside DB row locks.
+	notifyURL := ""
+	if s.cfg != nil && s.cfg.BackendPublicURL != "" {
+		notifyURL = s.cfg.BackendPublicURL + "/api/v1/payments/webhook"
+	}
 	orderID := fmt.Sprintf("ORD-%s-%s", strings.TrimPrefix(regCode, "PMRG-CFS-"), strings.ToUpper(uuid.NewString()[:6]))
+	var orderExpiry *time.Time
+	if payStage == "INITIAL" && paymentDueAt != nil {
+		orderExpiry = paymentDueAt
+	}
+	stageLabel := "Round 1 Initial Fee"
+	if payStage == "SELECTION" {
+		stageLabel = "Round 2 Selection Fee"
+	}
+	orderNote := fmt.Sprintf("%s | %s (%s) | Ref: %s", chCode, chTitle, stageLabel, regCode)
+	if chCode == "" {
+		orderNote = fmt.Sprintf("%s (%s) | Ref: %s", chTitle, stageLabel, regCode)
+	}
 	orderResp, err := s.provider.CreateOrder(ctx, payments.OrderRequest{
 		OrderID:       orderID,
 		AmountINR:     payableAmount,
@@ -225,13 +293,61 @@ func (s *PaymentService) CreateOrder(ctx context.Context, registrationID uuid.UU
 		CustomerName:  leaderName,
 		CustomerEmail: leaderEmail,
 		CustomerPhone: leaderPhone,
+		OrderNote:     orderNote,
+		OrderTags: map[string]string{
+			"challenge_slug":    chSlug,
+			"challenge_code":    chCode,
+			"challenge_sector":  chSector,
+			"registration_code": regCode,
+			"payment_stage":     payStage,
+		},
+		NotifyURL:       notifyURL,
+		OrderExpiryTime: orderExpiry,
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	var pay models.Payment
-	err = tx.QueryRow(ctx, `
+	// Phase 3: Short transaction to persist the new order safely against concurrent requests.
+	tx2, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx2.Rollback(ctx) }()
+
+	var currentRegStatus, currentPayStatus, currentSelStatus string
+	var currentInitPaid, currentSelPaid int
+	if err := tx2.QueryRow(ctx, `
+		SELECT registration_status, payment_status, selection_status, initial_paid_amount, selection_paid_amount
+		FROM registrations WHERE id = $1 FOR UPDATE
+	`, registrationID).Scan(&currentRegStatus, &currentPayStatus, &currentSelStatus, &currentInitPaid, &currentSelPaid); err != nil {
+		return nil, err
+	}
+	if payStage == "INITIAL" && (currentRegStatus == "CONFIRMED" || currentPayStatus == "SUCCESS") {
+		return nil, ErrAlreadyConfirmed
+	}
+	if payStage == "SELECTION" && (currentSelStatus != "SHORTLISTED" || (selectionFee > 0 && currentSelPaid >= selectionFee)) {
+		return nil, ErrAlreadyConfirmed
+	}
+
+	racePay, raceErr := scanPaymentRow(tx2.QueryRow(ctx, `
+		SELECT id, registration_id, order_id, COALESCE(transaction_id, ''), amount, currency,
+		       provider, COALESCE(payment_stage, 'INITIAL'), payment_status, COALESCE(provider_reference, ''), COALESCE(provider_session_id, ''),
+		       COALESCE(failure_reason, ''), verified_at, created_at, updated_at
+		FROM payments
+		WHERE registration_id = $1 AND payment_stage = $2 AND provider = $3 AND payment_status IN ('CREATED', 'PENDING')
+		ORDER BY created_at DESC
+		LIMIT 1
+	`, registrationID, payStage, providerName))
+	if raceErr == nil {
+		if racePay.PaymentStatus == "PENDING" {
+			return nil, ErrPendingPaymentExists
+		}
+		_ = tx2.Commit(ctx)
+		return &racePay, nil
+	}
+
+	pay, err := scanPaymentRow(tx2.QueryRow(ctx, `
 		INSERT INTO payments (
 			registration_id, order_id, amount, currency, provider, payment_stage, payment_status,
 			provider_reference, provider_session_id
@@ -240,18 +356,14 @@ func (s *PaymentService) CreateOrder(ctx context.Context, registrationID uuid.UU
 		          provider, payment_stage, payment_status, COALESCE(provider_reference, ''), COALESCE(provider_session_id, ''),
 		          COALESCE(failure_reason, ''), verified_at, created_at, updated_at
 	`, registrationID, orderResp.OrderID, payableAmount, currency, orderResp.Provider, payStage,
-		orderResp.ProviderReference, orderResp.ProviderSessionID).Scan(
-		&pay.ID, &pay.RegistrationID, &pay.OrderID, &pay.TransactionID, &pay.Amount, &pay.Currency,
-		&pay.Provider, &pay.PaymentStage, &pay.PaymentStatus, &pay.ProviderReference, &pay.ProviderSessionID,
-		&pay.FailureReason, &pay.VerifiedAt, &pay.CreatedAt, &pay.UpdatedAt,
-	)
+		orderResp.ProviderReference, orderResp.ProviderSessionID))
 	if err != nil {
 		return nil, err
 	}
 
 	reqPayload, _ := json.Marshal(map[string]interface{}{"amount": payableAmount, "currency": currency, "stage": payStage})
 	respPayload, _ := json.Marshal(orderResp)
-	_, err = tx.Exec(ctx, `
+	_, err = tx2.Exec(ctx, `
 		INSERT INTO payment_attempts (payment_id, registration_id, attempt_number, provider, status, request_payload, response_payload)
 		VALUES ($1, $2, (SELECT COALESCE(MAX(attempt_number), 0) + 1 FROM payment_attempts WHERE registration_id = $2), $3, 'CREATED', $4, $5)
 	`, pay.ID, registrationID, pay.Provider, string(reqPayload), string(respPayload))
@@ -259,14 +371,15 @@ func (s *PaymentService) CreateOrder(ctx context.Context, registrationID uuid.UU
 		return nil, err
 	}
 
-	if err := tx.Commit(ctx); err != nil {
+	if err := tx2.Commit(ctx); err != nil {
 		return nil, err
 	}
 
 	s.saveIdempotency(ctx, idempotencyKey, "create_order", reqHash, 201, pay)
 	s.audit.Log(ctx, "user", nil, callerEmail, "payment_order_created", "payment", pay.OrderID, map[string]interface{}{
 		"registration_id": registrationID,
-		"amount":          totalAmount,
+		"stage":           payStage,
+		"amount":          payableAmount,
 		"provider":        pay.Provider,
 	}, ip, ua)
 
@@ -324,7 +437,7 @@ func (s *PaymentService) VerifyPayment(ctx context.Context, orderID, callerEmail
 		return nil, nil, err
 	}
 
-	pay, reg, err := s.applyPaymentStatusAtomic(ctx, orderID, verRes.TransactionID, verRes.ProviderReference, verRes.Status, verRes.FailureReason, verRes.RawPayload, "user_verify", 0, "", ip, ua)
+	pay, reg, err := s.applyPaymentStatusWithCompletion(ctx, orderID, verRes.TransactionID, verRes.ProviderReference, verRes.Status, verRes.FailureReason, verRes.RawPayload, "user_verify", verRes.AmountINR, verRes.Currency, verRes.CompletedAt, ip, ua)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -336,10 +449,12 @@ func (s *PaymentService) VerifyPayment(ctx context.Context, orderID, callerEmail
 	return pay, reg, nil
 }
 
-// HandleWebhook processes provider webhooks idempotently with signature & amount verification.
+// HandleWebhook processes provider webhooks idempotently with signature, fingerprint deduplication, authoritative re-fetch & amount verification.
 func (s *PaymentService) HandleWebhook(ctx context.Context, headers map[string]string, rawBody []byte, ip, ua string) (*models.Payment, error) {
 	evt, err := s.provider.VerifyWebhookSignature(headers, rawBody)
 	if err != nil {
+		details := fmt.Sprintf("Signature verification failed from IP %s: %v", ip, err)
+		s.recordException(ctx, nil, nil, "", ip, "invalid_webhook_signature", details)
 		if s.notif != nil {
 			s.notif.NotifyAdminsByRoles(
 				ctx,
@@ -350,21 +465,87 @@ func (s *PaymentService) HandleWebhook(ctx context.Context, headers map[string]s
 				map[string]string{
 					"alert_type": "Invalid Webhook Signature",
 					"order_id":   "N/A",
-					"details":    fmt.Sprintf("Signature verification failed from IP %s: %v", ip, err),
+					"details":    details,
 				},
 			)
 		}
 		return nil, ErrWebhookUnauthorized
 	}
 
-	pay, _, err := s.applyPaymentStatusAtomic(ctx, evt.OrderID, evt.TransactionID, evt.ProviderReference, evt.Status, evt.FailureReason, string(rawBody), "webhook", evt.AmountINR, evt.Currency, ip, ua)
+	providerName := s.provider.Name()
+	if evt.Fingerprint != "" {
+		_, _ = s.pool.Exec(ctx, `
+			INSERT INTO payment_webhook_events (provider, fingerprint, order_id, event_type, refund_id, signed_at)
+			VALUES ($1, $2, $3, $4, $5, $6)
+			ON CONFLICT (provider, fingerprint) DO NOTHING
+		`, providerName, evt.Fingerprint, evt.OrderID, evt.EventType, evt.RefundID, evt.SignedAt)
+
+		var processedAt *time.Time
+		if err := s.pool.QueryRow(ctx, `
+			SELECT processed_at FROM payment_webhook_events WHERE provider = $1 AND fingerprint = $2
+		`, providerName, evt.Fingerprint).Scan(&processedAt); err == nil && processedAt != nil {
+			return s.GetPaymentByOrderID(ctx, evt.OrderID)
+		}
+	}
+
+	var pay *models.Payment
+	if evt.Status == "REFUNDED" {
+		pay, err = s.applyRefundWebhook(ctx, evt, string(rawBody), ip, ua)
+	} else {
+		txID := evt.TransactionID
+		provRef := evt.ProviderReference
+		status := evt.Status
+		reason := evt.FailureReason
+		payload := string(rawBody)
+		amt := evt.AmountINR
+		curr := evt.Currency
+		var completedAt *time.Time
+
+		// Authoritatively re-fetch Cashfree order & payment status whenever possible instead of trusting webhook body alone.
+		if providerName == "cashfree" {
+			if fetched, fetchErr := s.provider.FetchOrderStatus(ctx, evt.OrderID); fetchErr == nil && fetched != nil {
+				if fetched.TransactionID != "" {
+					txID = fetched.TransactionID
+				}
+				if fetched.ProviderReference != "" {
+					provRef = fetched.ProviderReference
+				}
+				status = fetched.Status
+				if fetched.FailureReason != "" {
+					reason = fetched.FailureReason
+				}
+				if fetched.RawPayload != "" {
+					payload = fetched.RawPayload
+				}
+				if fetched.AmountINR > 0 {
+					amt = fetched.AmountINR
+				}
+				if fetched.Currency != "" {
+					curr = fetched.Currency
+				}
+				completedAt = fetched.CompletedAt
+			}
+		}
+
+		pay, _, err = s.applyPaymentStatusWithCompletion(ctx, evt.OrderID, txID, provRef, status, reason, payload, "webhook", amt, curr, completedAt, ip, ua)
+	}
 	if err != nil {
 		return nil, err
+	}
+
+	if evt.Fingerprint != "" {
+		_, _ = s.pool.Exec(ctx, `
+			UPDATE payment_webhook_events SET processed_at = NOW() WHERE provider = $1 AND fingerprint = $2
+		`, providerName, evt.Fingerprint)
 	}
 	return pay, nil
 }
 
 func (s *PaymentService) applyPaymentStatusAtomic(ctx context.Context, orderID, txID, providerRef, targetStatus, failureReason, rawPayload, actorSource string, expectedEvtAmount int, expectedEvtCurrency string, ip, ua string) (*models.Payment, *models.Registration, error) {
+	return s.applyPaymentStatusWithCompletion(ctx, orderID, txID, providerRef, targetStatus, failureReason, rawPayload, actorSource, expectedEvtAmount, expectedEvtCurrency, nil, ip, ua)
+}
+
+func (s *PaymentService) applyPaymentStatusWithCompletion(ctx context.Context, orderID, txID, providerRef, targetStatus, failureReason, rawPayload, actorSource string, expectedEvtAmount int, expectedEvtCurrency string, completedAt *time.Time, ip, ua string) (*models.Payment, *models.Registration, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -376,14 +557,16 @@ func (s *PaymentService) applyPaymentStatusAtomic(ctx context.Context, orderID, 
 	var expectedAmount int
 	var currency string
 	var paymentUnlocked bool
+	var paymentDueAt *time.Time
 
 	err = tx.QueryRow(ctx, `
-		SELECT p.id, p.registration_id, p.payment_status, r.registration_status, r.team_leader_email, p.provider, p.payment_stage, p.amount, p.currency, r.payment_unlocked
+		SELECT p.id, p.registration_id, p.payment_status, r.registration_status, r.team_leader_email, p.provider, p.payment_stage, p.amount, p.currency, COALESCE(rr.payment_unlocked, FALSE), rr.payment_due_at
 		FROM payments p
 		JOIN registrations r ON r.id = p.registration_id
+		LEFT JOIN registration_reviews rr ON rr.registration_id = r.id
 		WHERE p.order_id = $1
 		FOR UPDATE OF p, r
-	`, orderID).Scan(&payID, &regID, &oldPayStatus, &oldRegStatus, &leaderEmail, &provider, &payStage, &expectedAmount, &currency, &paymentUnlocked)
+	`, orderID).Scan(&payID, &regID, &oldPayStatus, &oldRegStatus, &leaderEmail, &provider, &payStage, &expectedAmount, &currency, &paymentUnlocked, &paymentDueAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, nil, ErrOrderNotFound
@@ -401,6 +584,8 @@ func (s *PaymentService) applyPaymentStatusAtomic(ctx context.Context, orderID, 
 
 	// Verify webhook amount and currency match the authoritative database order.
 	if (expectedEvtAmount > 0 && expectedEvtAmount != expectedAmount) || (expectedEvtCurrency != "" && !strings.EqualFold(expectedEvtCurrency, currency)) {
+		details := fmt.Sprintf("Expected %s %d, got %s %d (actor: %s, tx: %s)", currency, expectedAmount, expectedEvtCurrency, expectedEvtAmount, actorSource, txID)
+		s.recordException(ctx, &payID, &regID, orderID, txID, "amount_or_currency_mismatch", details)
 		if s.notif != nil {
 			s.notif.NotifyAdminsByRoles(
 				ctx,
@@ -411,7 +596,7 @@ func (s *PaymentService) applyPaymentStatusAtomic(ctx context.Context, orderID, 
 				map[string]string{
 					"alert_type": "Payment Amount/Currency Mismatch",
 					"order_id":   orderID,
-					"details":    fmt.Sprintf("Expected %s %d, got %s %d (actor: %s, tx: %s)", currency, expectedAmount, expectedEvtCurrency, expectedEvtAmount, actorSource, txID),
+					"details":    details,
 				},
 			)
 		}
@@ -421,20 +606,35 @@ func (s *PaymentService) applyPaymentStatusAtomic(ctx context.Context, orderID, 
 	var verifiedAt *time.Time
 	newRegStatus := oldRegStatus
 	var confirmedAt *time.Time
+	latePayment := false
 
 	switch targetStatus {
 	case "SUCCESS":
 		now := time.Now().UTC()
-		verifiedAt = &now
-		confirmedAt = &now
-		newRegStatus = "CONFIRMED"
+		settleTime := now
+		if completedAt != nil && !completedAt.IsZero() {
+			settleTime = completedAt.UTC()
+		}
+		verifiedAt = &settleTime
+		if payStage != "SELECTION" && actorSource != "admin" && paymentDueAt != nil && settleTime.After(paymentDueAt.UTC()) {
+			latePayment = true
+			newRegStatus = "PAYMENT_EXPIRED"
+			if strings.TrimSpace(failureReason) == "" {
+				failureReason = "Payment completed after the registration payment window expired; flagged for organizer review."
+			}
+		} else {
+			confirmedAt = &now
+			newRegStatus = "CONFIRMED"
+		}
 	case "PENDING":
 		if payStage != "SELECTION" {
 			newRegStatus = "PAYMENT_PROCESSING"
 		}
 	case "FAILED", "CANCELLED", "EXPIRED":
 		if payStage != "SELECTION" {
-			if paymentUnlocked || oldRegStatus == "PAYMENT_ELIGIBLE" {
+			if paymentDueAt != nil && time.Now().UTC().After(paymentDueAt.UTC()) {
+				newRegStatus = "PAYMENT_EXPIRED"
+			} else if paymentUnlocked || oldRegStatus == "PAYMENT_ELIGIBLE" {
 				newRegStatus = "PAYMENT_ELIGIBLE"
 			} else {
 				newRegStatus = "PENDING_PAYMENT"
@@ -507,7 +707,11 @@ func (s *PaymentService) applyPaymentStatusAtomic(ctx context.Context, orderID, 
 	if targetStatus == "SUCCESS" {
 		_, _ = tx.Exec(ctx, `
 			UPDATE registration_drafts SET status = 'SUBMITTED', linked_registration_id = $1, updated_at = NOW()
-			WHERE LOWER(email) = LOWER($2) AND status = 'ACTIVE'
+			WHERE status = 'ACTIVE'
+			  AND (
+				linked_registration_id = $1
+				OR (LOWER(email) = LOWER($2) AND challenge_id = (SELECT challenge_id FROM registrations WHERE id = $1))
+			  )
 		`, regID, leaderEmail)
 	}
 
@@ -528,36 +732,71 @@ func (s *PaymentService) applyPaymentStatusAtomic(ctx context.Context, orderID, 
 
 	// Send transactional notifications after commit
 	if reg != nil {
+		stageLabel := "Round 1 Entry Fee"
+		if payStage == "SELECTION" {
+			stageLabel = "Round 2 Selection Fee"
+		}
 		switch targetStatus {
 		case "SUCCESS":
-			s.notif.SendTemplate(ctx, reg.TeamLeaderEmail, reg.TeamName, notifications.TplPaymentSuccessful, map[string]string{
-				"amount":         fmt.Sprintf("%d", reg.TotalAmount),
-				"order_id":       orderID,
-				"transaction_id": txID,
-			})
-			for _, member := range reg.Participants {
-				s.notif.SendTemplate(ctx, member.Email, member.FullName, notifications.TplRegistrationConfirmed, map[string]string{
+			if latePayment {
+				details := fmt.Sprintf("Order %s settled %s %d after payment window expiry (%s • %s). Review to confirm or refund.", orderID, currency, expectedAmount, reg.RegistrationCode, reg.ChallengeTitle)
+				s.recordException(ctx, &payID, &regID, orderID, txID, "late_payment_after_expiry", details)
+				if s.notif != nil {
+					s.notif.NotifyAdminsByRoles(
+						ctx,
+						[]string{string(models.RoleSuperAdmin), string(models.RoleFinanceManager)},
+						[]string{s.cfg.BootstrapAdminEmail},
+						false,
+						notifications.TplAdminFinanceAlert,
+						map[string]string{
+							"alert_type": "Late Payment After Expiry",
+							"order_id":   orderID,
+							"details":    details,
+						},
+					)
+				}
+			} else {
+				s.notif.SendTemplate(ctx, reg.TeamLeaderEmail, reg.TeamName, notifications.TplPaymentSuccessful, map[string]string{
+					"amount":            fmt.Sprintf("%d", expectedAmount),
+					"order_id":          orderID,
+					"transaction_id":    txID,
 					"registration_code": reg.RegistrationCode,
 					"challenge_title":   reg.ChallengeTitle,
-					"registration_type": reg.RegistrationType,
-					"amount":            fmt.Sprintf("%d", reg.TotalAmount),
+					"payment_stage":     stageLabel,
 				})
+				if payStage != "SELECTION" {
+					for _, member := range reg.Participants {
+						s.notif.SendTemplate(ctx, member.Email, member.FullName, notifications.TplRegistrationConfirmed, map[string]string{
+							"registration_code": reg.RegistrationCode,
+							"challenge_title":   reg.ChallengeTitle,
+							"registration_type": reg.RegistrationType,
+							"amount":            fmt.Sprintf("%d", expectedAmount),
+						})
+					}
+				}
 			}
 		case "FAILED", "CANCELLED":
 			s.notif.SendTemplate(ctx, reg.TeamLeaderEmail, reg.TeamName, notifications.TplPaymentFailed, map[string]string{
-				"order_id": orderID,
+				"order_id":          orderID,
+				"registration_code": reg.RegistrationCode,
+				"challenge_title":   reg.ChallengeTitle,
+				"payment_stage":     stageLabel,
 			})
 		case "PENDING":
 			s.notif.SendTemplate(ctx, reg.TeamLeaderEmail, reg.TeamName, notifications.TplPaymentPending, map[string]string{
-				"order_id": orderID,
+				"order_id":          orderID,
+				"registration_code": reg.RegistrationCode,
+				"challenge_title":   reg.ChallengeTitle,
+				"payment_stage":     stageLabel,
 			})
 		}
 	}
 
 	s.audit.Log(ctx, actorSource, nil, leaderEmail, "payment_status_updated", "payment", orderID, map[string]interface{}{
-		"from_status": oldPayStatus,
-		"to_status":   targetStatus,
-		"tx_id":       txID,
+		"from_status":  oldPayStatus,
+		"to_status":    targetStatus,
+		"tx_id":        txID,
+		"late_payment": latePayment,
 	}, ip, ua)
 
 	return pay, reg, nil
@@ -566,21 +805,42 @@ func (s *PaymentService) applyPaymentStatusAtomic(ctx context.Context, orderID, 
 func (s *PaymentService) GetPaymentByOrderID(ctx context.Context, orderID string) (*models.Payment, error) {
 	var pay models.Payment
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, registration_id, order_id, COALESCE(transaction_id, ''), amount, currency,
-		       provider, COALESCE(payment_stage, 'INITIAL'), payment_status, COALESCE(provider_reference, ''), COALESCE(provider_session_id, ''),
-		       COALESCE(failure_reason, ''), verified_at, created_at, updated_at
-		FROM payments
-		WHERE order_id = $1
+		SELECT p.id, p.registration_id, p.order_id, COALESCE(p.transaction_id, ''), p.amount, p.currency,
+		       p.provider, COALESCE(p.payment_stage, 'INITIAL'), p.payment_status, COALESCE(p.provider_reference, ''), COALESCE(p.provider_session_id, ''),
+		       COALESCE(p.failure_reason, ''),
+		       COALESCE((SELECT pr.refund_id FROM payment_refunds pr WHERE pr.payment_id = p.id ORDER BY pr.created_at DESC LIMIT 1), ''),
+		       COALESCE((SELECT SUM(pr.amount) FROM payment_refunds pr WHERE pr.payment_id = p.id AND pr.refund_status IN ('PENDING', 'SUCCESS')), 0),
+		       (SELECT MAX(pr.refunded_at) FROM payment_refunds pr WHERE pr.payment_id = p.id AND pr.refund_status = 'SUCCESS'),
+		       p.verified_at, p.created_at, p.updated_at
+		FROM payments p
+		WHERE p.order_id = $1
 	`, orderID).Scan(
 		&pay.ID, &pay.RegistrationID, &pay.OrderID, &pay.TransactionID, &pay.Amount, &pay.Currency,
 		&pay.Provider, &pay.PaymentStage, &pay.PaymentStatus, &pay.ProviderReference, &pay.ProviderSessionID,
-		&pay.FailureReason, &pay.VerifiedAt, &pay.CreatedAt, &pay.UpdatedAt,
+		&pay.FailureReason, &pay.RefundID, &pay.RefundAmount, &pay.RefundedAt, &pay.VerifiedAt, &pay.CreatedAt, &pay.UpdatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrOrderNotFound
 		}
 		return nil, err
+	}
+	rRows, rErr := s.pool.Query(ctx, `
+		SELECT id, payment_id, refund_id, COALESCE(cf_refund_id, ''), amount, currency,
+		       refund_status, COALESCE(reason, ''), initiated_by, refunded_at, created_at, updated_at
+		FROM payment_refunds
+		WHERE payment_id = $1
+		ORDER BY created_at DESC
+	`, pay.ID)
+	if rErr == nil {
+		defer rRows.Close()
+		for rRows.Next() {
+			var pr models.PaymentRefund
+			if rRows.Scan(&pr.ID, &pr.PaymentID, &pr.RefundID, &pr.CFRefundID, &pr.Amount, &pr.Currency,
+				&pr.RefundStatus, &pr.Reason, &pr.InitiatedBy, &pr.RefundedAt, &pr.CreatedAt, &pr.UpdatedAt) == nil {
+				pay.Refunds = append(pay.Refunds, pr)
+			}
+		}
 	}
 	return &pay, nil
 }
@@ -611,4 +871,442 @@ func (s *PaymentService) ReconcilePaymentByAdmin(ctx context.Context, orderID, n
 	}, ip, ua)
 
 	return pay, nil
+}
+
+func (s *PaymentService) applyRefundWebhook(ctx context.Context, evt *payments.WebhookEvent, rawPayload, ip, ua string) (*models.Payment, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var payID, regID uuid.UUID
+	var oldPayStatus, oldRegStatus, leaderEmail, provider, payStage, currency string
+	var expectedAmount int
+	err = tx.QueryRow(ctx, `
+		SELECT p.id, p.registration_id, p.payment_status, r.registration_status, r.team_leader_email,
+		       p.provider, COALESCE(p.payment_stage, 'INITIAL'), p.amount, p.currency
+		FROM payments p
+		JOIN registrations r ON r.id = p.registration_id
+		WHERE p.order_id = $1
+		FOR UPDATE OF p, r
+	`, evt.OrderID).Scan(&payID, &regID, &oldPayStatus, &oldRegStatus, &leaderEmail, &provider, &payStage, &expectedAmount, &currency)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrOrderNotFound
+		}
+		return nil, err
+	}
+
+	if (evt.RefundAmountINR > expectedAmount) || (evt.Currency != "" && !strings.EqualFold(evt.Currency, currency)) {
+		return nil, ErrAmountMismatch
+	}
+
+	refundAmt := evt.RefundAmountINR
+	if refundAmt <= 0 {
+		refundAmt = expectedAmount
+	}
+
+	refID := strings.TrimSpace(evt.RefundID)
+	if refID == "" {
+		refID = fmt.Sprintf("REF-WH-%s", strings.TrimPrefix(evt.OrderID, "ORD-"))
+	}
+
+	if rawPayload == "" {
+		rawPayload = "{}"
+	}
+
+	var existingStatus string
+	_ = tx.QueryRow(ctx, `SELECT refund_status FROM payment_refunds WHERE refund_id = $1 FOR UPDATE`, refID).Scan(&existingStatus)
+	if existingStatus == "SUCCESS" || (existingStatus == "" && oldPayStatus == "REFUNDED") {
+		_ = tx.Commit(ctx)
+		return s.GetPaymentByOrderID(ctx, evt.OrderID)
+	}
+
+	var priorSuccessSum int
+	_ = tx.QueryRow(ctx, `
+		SELECT COALESCE(SUM(amount), 0) FROM payment_refunds
+		WHERE payment_id = $1 AND refund_status = 'SUCCESS' AND refund_id <> $2
+	`, payID, refID).Scan(&priorSuccessSum)
+	if priorSuccessSum+refundAmt > expectedAmount {
+		return nil, ErrAmountMismatch
+	}
+
+	if _, err = tx.Exec(ctx, `
+		INSERT INTO payment_refunds (
+			payment_id, registration_id, refund_id, cf_refund_id, amount, currency,
+			refund_status, reason, provider_payload, refunded_at
+		) VALUES ($1, $2, $3, $4, $5, $6, 'SUCCESS', $7, $8::jsonb, NOW())
+		ON CONFLICT (refund_id) DO UPDATE SET
+			cf_refund_id = COALESCE(NULLIF(EXCLUDED.cf_refund_id, ''), payment_refunds.cf_refund_id),
+			amount = EXCLUDED.amount,
+			refund_status = 'SUCCESS',
+			reason = COALESCE(NULLIF(EXCLUDED.reason, ''), payment_refunds.reason),
+			provider_payload = EXCLUDED.provider_payload,
+			refunded_at = COALESCE(payment_refunds.refunded_at, NOW()),
+			updated_at = NOW()
+	`, payID, regID, refID, strings.TrimSpace(evt.ProviderReference), refundAmt, currency, strings.TrimSpace(evt.FailureReason), rawPayload); err != nil {
+		return nil, err
+	}
+
+	totalRefunded := priorSuccessSum + refundAmt
+	newPayStatus := oldPayStatus
+	if totalRefunded >= expectedAmount {
+		newPayStatus = "REFUNDED"
+	}
+
+	_, err = tx.Exec(ctx, `
+		UPDATE payments SET
+			payment_status = $2,
+			provider_reference = COALESCE(NULLIF($3, ''), provider_reference),
+			failure_reason = COALESCE(NULLIF($4, ''), failure_reason),
+			updated_at = NOW()
+		WHERE id = $1
+	`, payID, newPayStatus, evt.ProviderReference, evt.FailureReason)
+	if err != nil {
+		return nil, err
+	}
+
+	if payStage == "SELECTION" {
+		_, err = tx.Exec(ctx, `
+			UPDATE registrations SET
+				selection_paid_amount = GREATEST(0, selection_paid_amount - $2),
+				total_amount = GREATEST(0, total_amount - $2),
+				updated_at = NOW()
+			WHERE id = $1
+		`, regID, refundAmt)
+	} else if totalRefunded >= expectedAmount {
+		_, err = tx.Exec(ctx, `
+			UPDATE registrations SET
+				initial_paid_amount = GREATEST(0, initial_paid_amount - $2),
+				total_amount = GREATEST(0, total_amount - $2),
+				payment_status = 'REFUNDED',
+				registration_status = 'CANCELLED',
+				updated_at = NOW()
+			WHERE id = $1
+		`, regID, refundAmt)
+		_, _ = tx.Exec(ctx, `
+			UPDATE registration_reviews SET payment_unlocked = FALSE, updated_at = NOW() WHERE registration_id = $1
+		`, regID)
+		if err == nil && oldRegStatus != "CANCELLED" {
+			_, _ = tx.Exec(ctx, `
+				INSERT INTO registration_status_history (registration_id, from_status, to_status, changed_by_type, reason)
+				VALUES ($1, $2, 'CANCELLED', 'webhook', $3)
+			`, regID, oldRegStatus, fmt.Sprintf("Payment refunded (order %s, refund %s)", evt.OrderID, refID))
+		}
+	} else {
+		_, err = tx.Exec(ctx, `
+			UPDATE registrations SET
+				initial_paid_amount = GREATEST(0, initial_paid_amount - $2),
+				total_amount = GREATEST(0, total_amount - $2),
+				updated_at = NOW()
+			WHERE id = $1
+		`, regID, refundAmt)
+	}
+	if err != nil {
+		return nil, err
+	}
+	_, _ = tx.Exec(ctx, `
+		INSERT INTO payment_attempts (payment_id, registration_id, attempt_number, provider, status, response_payload)
+		VALUES ($1, $2, (SELECT COALESCE(MAX(attempt_number), 0) + 1 FROM payment_attempts WHERE registration_id = $2), $3, 'REFUNDED', $4::jsonb)
+	`, payID, regID, provider, rawPayload)
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+
+	if s.notif != nil {
+		s.notif.NotifyAdminsByRoles(
+			ctx,
+			[]string{string(models.RoleSuperAdmin), string(models.RoleFinanceManager)},
+			[]string{s.cfg.BootstrapAdminEmail},
+			false,
+			notifications.TplAdminFinanceAlert,
+			map[string]string{
+				"alert_type": "Payment Refund Processed",
+				"order_id":   evt.OrderID,
+				"details":    fmt.Sprintf("Refund %s for %s %d settled via Cashfree webhook.", evt.RefundID, currency, refundAmt),
+			},
+		)
+	}
+	s.audit.Log(ctx, "webhook", nil, leaderEmail, "payment_refunded", "payment", evt.OrderID, map[string]interface{}{
+		"refund_id":     evt.RefundID,
+		"refund_amount": refundAmt,
+		"stage":         payStage,
+	}, ip, ua)
+
+	return s.GetPaymentByOrderID(ctx, evt.OrderID)
+}
+
+// ReconcilePendingOrders polls open Cashfree orders older than 45s so abandoned tabs/delayed webhooks settle automatically.
+func (s *PaymentService) ReconcilePendingOrders(ctx context.Context) (int, error) {
+	if s.provider == nil || s.provider.Name() != "cashfree" {
+		return 0, nil
+	}
+
+	type pendingOrderRow struct {
+		orderID       string
+		paymentStatus string
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT order_id, payment_status
+		FROM payments
+		WHERE provider = 'cashfree'
+		  AND payment_status IN ('CREATED', 'PENDING')
+		  AND created_at < NOW() - INTERVAL '45 seconds'
+		ORDER BY updated_at ASC
+		LIMIT 25
+	`)
+	if err != nil {
+		return 0, err
+	}
+	var candidates []pendingOrderRow
+	for rows.Next() {
+		var r pendingOrderRow
+		if scanErr := rows.Scan(&r.orderID, &r.paymentStatus); scanErr == nil {
+			candidates = append(candidates, r)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+
+	updated := 0
+	for _, item := range candidates {
+		res, fetchErr := s.provider.FetchOrderStatus(ctx, item.orderID)
+		if fetchErr != nil || res == nil {
+			continue
+		}
+		if res.Status == item.paymentStatus || (item.paymentStatus == "CREATED" && res.Status == "PENDING" && res.TransactionID == "") {
+			continue
+		}
+		if _, _, applyErr := s.applyPaymentStatusWithCompletion(
+			ctx, item.orderID, res.TransactionID, res.ProviderReference, res.Status, res.FailureReason,
+			res.RawPayload, "reconcile_worker", res.AmountINR, res.Currency, res.CompletedAt, "", "",
+		); applyErr == nil {
+			updated++
+		} else if s.logger != nil {
+			s.logger.Warn("payment_worker_reconcile_failed", "order_id", item.orderID, "error", applyErr)
+		}
+	}
+
+	// Reconcile any in-flight initiated refunds that have not yet settled as SUCCESS in payment_refunds.
+	refRows, refErr := s.pool.Query(ctx, `
+		SELECT p.order_id, pr.refund_id, pr.amount, pr.currency
+		FROM payment_refunds pr
+		JOIN payments p ON p.id = pr.payment_id
+		WHERE p.provider = 'cashfree'
+		  AND pr.refund_status = 'PENDING'
+		ORDER BY pr.updated_at ASC
+		LIMIT 15
+	`)
+	if refErr == nil {
+		type pendingRefundRow struct {
+			orderID, refundID, currency string
+			amountINR                   int
+		}
+		var refCandidates []pendingRefundRow
+		for refRows.Next() {
+			var r pendingRefundRow
+			if scanErr := refRows.Scan(&r.orderID, &r.refundID, &r.amountINR, &r.currency); scanErr == nil {
+				refCandidates = append(refCandidates, r)
+			}
+		}
+		refRows.Close()
+		for _, rc := range refCandidates {
+			res, fetchErr := s.provider.FetchRefundStatus(ctx, rc.orderID, rc.refundID)
+			if fetchErr != nil || res == nil || res.Status != "REFUNDED" {
+				continue
+			}
+			amt := res.AmountINR
+			if amt <= 0 {
+				amt = rc.amountINR
+			}
+			curr := res.Currency
+			if curr == "" {
+				curr = rc.currency
+			}
+			if _, applyErr := s.applyRefundWebhook(ctx, &payments.WebhookEvent{
+				OrderID:           rc.orderID,
+				RefundID:          rc.refundID,
+				ProviderReference: res.ProviderReference,
+				Status:            "REFUNDED",
+				RefundAmountINR:   amt,
+				Currency:          curr,
+				FailureReason:     res.FailureReason,
+			}, res.RawPayload, "", ""); applyErr == nil {
+				updated++
+			}
+		}
+	}
+	return updated, nil
+}
+
+func (s *PaymentService) recordException(ctx context.Context, payID, regID *uuid.UUID, orderID, evidenceRef, code, details string) {
+	_, _ = s.pool.Exec(ctx, `
+		INSERT INTO payment_exceptions (payment_id, registration_id, order_id, evidence_ref, code, details)
+		VALUES ($1, $2, $3, $4, $5, $6)
+	`, payID, regID, orderID, evidenceRef, code, details)
+}
+
+// InitiateRefundByAdmin initiates a full or partial refund through the configured payment provider with full audit logging.
+func (s *PaymentService) InitiateRefundByAdmin(ctx context.Context, orderID string, amountINR int, reason string, adminID uuid.UUID, adminEmail, ip, ua string) (*models.Payment, error) {
+	reason = strings.TrimSpace(reason)
+	if len(reason) < 3 || len(reason) > 500 {
+		return nil, errors.New("refund reason must be between 3 and 500 characters")
+	}
+
+	pay, err := s.GetPaymentByOrderID(ctx, orderID)
+	if err != nil {
+		return nil, err
+	}
+	if pay.PaymentStatus != "SUCCESS" {
+		return nil, fmt.Errorf("only settled SUCCESS payments can be refunded (current status: %s)", pay.PaymentStatus)
+	}
+	var committedRefundSum int
+	_ = s.pool.QueryRow(ctx, `
+		SELECT COALESCE(SUM(amount), 0)
+		FROM payment_refunds
+		WHERE payment_id = $1 AND refund_status IN ('PENDING', 'SUCCESS')
+	`, pay.ID).Scan(&committedRefundSum)
+	remainingRefundable := pay.Amount - committedRefundSum
+	if remainingRefundable <= 0 {
+		return nil, errors.New("this payment has already been fully refunded or has a full refund pending")
+	}
+	if amountINR <= 0 {
+		amountINR = remainingRefundable
+	}
+	if amountINR > remainingRefundable {
+		return nil, fmt.Errorf("refund amount ₹%d exceeds remaining refundable balance ₹%d", amountINR, remainingRefundable)
+	}
+	if pay.Provider != s.provider.Name() {
+		return nil, fmt.Errorf("order provider (%s) does not match active provider (%s)", pay.Provider, s.provider.Name())
+	}
+
+	refundID := fmt.Sprintf("REF-%s-%s", strings.TrimPrefix(pay.OrderID, "ORD-"), strings.ToUpper(uuid.NewString()[:6]))
+	if len(refundID) > 40 {
+		refundID = refundID[:40]
+	}
+
+	res, err := s.provider.CreateRefund(ctx, payments.RefundRequest{
+		OrderID:   pay.OrderID,
+		RefundID:  refundID,
+		AmountINR: amountINR,
+		Reason:    reason,
+	})
+	if err != nil {
+		s.recordException(ctx, &pay.ID, &pay.RegistrationID, pay.OrderID, refundID, "refund_initiation_failed", err.Error())
+		return nil, err
+	}
+
+	// Persist initiated refund row in payment_refunds before checking immediate completion.
+	rawPl := strings.TrimSpace(res.RawPayload)
+	if rawPl == "" {
+		rawPl = "{}"
+	}
+	_, _ = s.pool.Exec(ctx, `
+		INSERT INTO payment_refunds (
+			payment_id, registration_id, refund_id, cf_refund_id, amount, currency,
+			refund_status, reason, initiated_by, provider_payload
+		) VALUES ($1, $2, $3, $4, $5, $6, 'PENDING', $7, $8, $9::jsonb)
+		ON CONFLICT (refund_id) DO NOTHING
+	`, pay.ID, pay.RegistrationID, res.RefundID, strings.TrimSpace(res.ProviderReference), amountINR, pay.Currency, reason, adminID, rawPl)
+
+	_, _ = s.pool.Exec(ctx, `
+		UPDATE payments SET
+			provider_reference = COALESCE(NULLIF($2, ''), provider_reference),
+			failure_reason = COALESCE(NULLIF($3, ''), failure_reason),
+			updated_at = NOW()
+		WHERE id = $1
+	`, pay.ID, res.ProviderReference, reason)
+
+	s.audit.Log(ctx, "admin", &adminID, adminEmail, "admin_refund_initiated", "payment", pay.OrderID, map[string]interface{}{
+		"refund_id":     res.RefundID,
+		"refund_amount": amountINR,
+		"status":        res.Status,
+		"reason":        reason,
+	}, ip, ua)
+
+	if res.Status == "REFUNDED" {
+		return s.applyRefundWebhook(ctx, &payments.WebhookEvent{
+			OrderID:           pay.OrderID,
+			RefundID:          res.RefundID,
+			ProviderReference: res.ProviderReference,
+			Status:            "REFUNDED",
+			RefundAmountINR:   amountINR,
+			Currency:          pay.Currency,
+			FailureReason:     reason,
+		}, res.RawPayload, ip, ua)
+	}
+
+	return s.GetPaymentByOrderID(ctx, pay.OrderID)
+}
+
+func (s *PaymentService) ListPaymentExceptions(ctx context.Context, onlyOpen bool, page, limit int) ([]models.PaymentException, int, error) {
+	if page < 1 {
+		page = 1
+	}
+	if limit < 1 || limit > 100 {
+		limit = 25
+	}
+	offset := (page - 1) * limit
+
+	where := ""
+	if onlyOpen {
+		where = "WHERE resolved_at IS NULL"
+	}
+
+	var total int
+	if err := s.pool.QueryRow(ctx, "SELECT COUNT(*) FROM payment_exceptions "+where).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, payment_id, registration_id, order_id, evidence_ref, code, details,
+		       resolved_at, resolved_by, resolution_note, created_at
+		FROM payment_exceptions
+		`+where+`
+		ORDER BY created_at DESC
+		LIMIT $1 OFFSET $2
+	`, limit, offset)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+
+	list := make([]models.PaymentException, 0)
+	for rows.Next() {
+		var ex models.PaymentException
+		if err := rows.Scan(
+			&ex.ID, &ex.PaymentID, &ex.RegistrationID, &ex.OrderID, &ex.EvidenceRef,
+			&ex.Code, &ex.Details, &ex.ResolvedAt, &ex.ResolvedBy, &ex.ResolutionNote, &ex.CreatedAt,
+		); err != nil {
+			return nil, 0, err
+		}
+		list = append(list, ex)
+	}
+	return list, total, rows.Err()
+}
+
+func (s *PaymentService) ResolvePaymentException(ctx context.Context, exceptionID, adminID uuid.UUID, adminEmail, note, ip, ua string) error {
+	note = strings.TrimSpace(note)
+	if len(note) < 3 || len(note) > 500 {
+		return errors.New("resolution note must be between 3 and 500 characters")
+	}
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE payment_exceptions
+		SET resolved_at = NOW(), resolved_by = $2, resolution_note = $3
+		WHERE id = $1 AND resolved_at IS NULL
+	`, exceptionID, adminID, note)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return errors.New("payment exception not found or already resolved")
+	}
+	s.audit.Log(ctx, "admin", &adminID, adminEmail, "payment_exception_resolved", "payment_exception", exceptionID.String(), map[string]interface{}{
+		"note": note,
+	}, ip, ua)
+	return nil
 }

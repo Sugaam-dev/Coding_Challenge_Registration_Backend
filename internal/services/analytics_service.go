@@ -131,21 +131,22 @@ func (s *AnalyticsService) GetOverview(ctx context.Context) (*OverviewStats, err
 	err := s.pool.QueryRow(ctx, `
 		SELECT
 			COUNT(*),
-			COUNT(*) FILTER (WHERE registration_status = 'CONFIRMED'),
-			COUNT(*) FILTER (WHERE registration_status IN ('UNDER_REVIEW', 'PAYMENT_ELIGIBLE', 'PENDING_PAYMENT', 'PAYMENT_PROCESSING', 'DRAFT')),
-			COUNT(*) FILTER (WHERE registration_status = 'UNDER_REVIEW'),
-			COUNT(*) FILTER (WHERE registration_status = 'PAYMENT_ELIGIBLE'),
-			COUNT(*) FILTER (WHERE registration_status = 'PAYMENT_EXPIRED'),
-			COUNT(*) FILTER (WHERE registration_status = 'WAITLISTED'),
-			COUNT(*) FILTER (WHERE registration_status = 'REJECTED'),
-			COUNT(*) FILTER (WHERE willing_to_pay = 'YES' AND registration_status != 'REJECTED'),
-			COUNT(*) FILTER (WHERE willing_to_pay = 'NO' AND registration_status != 'REJECTED'),
-			COUNT(*) FILTER (WHERE willing_to_pay = 'PENDING' AND registration_status IN ('UNDER_REVIEW', 'WAITLISTED')),
-			COALESCE(SUM(CASE WHEN initial_fee_inr > 0 THEN initial_fee_inr ELSE total_amount END) FILTER (WHERE willing_to_pay = 'YES' AND payment_status != 'SUCCESS' AND registration_status NOT IN ('REJECTED', 'PAYMENT_EXPIRED')), 0),
-			COUNT(*) FILTER (WHERE registration_type = 'solo'),
-			COUNT(*) FILTER (WHERE registration_type = 'team_2'),
-			COUNT(*) FILTER (WHERE registration_type = 'team_4')
-		FROM registrations
+			COUNT(*) FILTER (WHERE r.registration_status = 'CONFIRMED'),
+			COUNT(*) FILTER (WHERE r.registration_status IN ('UNDER_REVIEW', 'PAYMENT_ELIGIBLE', 'PENDING_PAYMENT', 'PAYMENT_PROCESSING', 'DRAFT')),
+			COUNT(*) FILTER (WHERE r.registration_status = 'UNDER_REVIEW'),
+			COUNT(*) FILTER (WHERE r.registration_status = 'PAYMENT_ELIGIBLE'),
+			COUNT(*) FILTER (WHERE r.registration_status = 'PAYMENT_EXPIRED'),
+			COUNT(*) FILTER (WHERE r.registration_status = 'WAITLISTED'),
+			COUNT(*) FILTER (WHERE r.registration_status = 'REJECTED'),
+			COUNT(*) FILTER (WHERE COALESCE(rr.willing_to_pay, 'PENDING') = 'YES' AND r.registration_status != 'REJECTED'),
+			COUNT(*) FILTER (WHERE COALESCE(rr.willing_to_pay, 'PENDING') = 'NO' AND r.registration_status != 'REJECTED'),
+			COUNT(*) FILTER (WHERE COALESCE(rr.willing_to_pay, 'PENDING') = 'PENDING' AND r.registration_status IN ('UNDER_REVIEW', 'WAITLISTED')),
+			COALESCE(SUM(CASE WHEN r.initial_fee_inr > 0 THEN r.initial_fee_inr ELSE r.total_amount END) FILTER (WHERE COALESCE(rr.willing_to_pay, 'PENDING') = 'YES' AND r.payment_status != 'SUCCESS' AND r.registration_status NOT IN ('REJECTED', 'PAYMENT_EXPIRED')), 0),
+			COUNT(*) FILTER (WHERE r.registration_type = 'solo'),
+			COUNT(*) FILTER (WHERE r.registration_type = 'team_2'),
+			COUNT(*) FILTER (WHERE r.registration_type = 'team_4')
+		FROM registrations r
+		LEFT JOIN registration_reviews rr ON rr.registration_id = r.id
 	`).Scan(
 		&stats.TotalRegistrations,
 		&stats.ConfirmedRegistrations,
@@ -271,6 +272,9 @@ func (s *AnalyticsService) GetOverview(ctx context.Context) (*OverviewStats, err
 
 	if stats.Funnel.RegistrationVisits > 0 {
 		stats.Funnel.ConversionRate = float64(stats.ConfirmedRegistrations) * 100 / float64(stats.Funnel.RegistrationVisits)
+		if stats.Funnel.ConversionRate > 100 {
+			stats.Funnel.ConversionRate = 100
+		}
 	}
 
 	if s.cache != nil {

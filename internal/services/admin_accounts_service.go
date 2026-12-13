@@ -463,7 +463,7 @@ func (s *AdminService) ListAdmins(ctx context.Context, currentAdminID uuid.UUID)
 			a.created_at,
 			(SELECT COUNT(*) FROM audit_logs al WHERE al.actor_type = 'admin' AND al.actor_id = a.id) AS audit_count,
 			(SELECT COUNT(*) FROM submissions sub WHERE sub.reviewed_by = a.id) AS reviewed_count,
-			(SELECT COUNT(*) FROM registrations reg WHERE reg.payment_unlocked_by = a.id) AS unlocked_count,
+			(SELECT COUNT(*) FROM registration_reviews rr WHERE rr.payment_unlocked_by = a.id) AS unlocked_count,
 			(SELECT COUNT(*) FROM admin_sessions s WHERE s.admin_user_id = a.id AND s.revoked_at IS NULL AND s.expires_at > NOW()) AS active_sessions
 		FROM admin_users a
 		ORDER BY
@@ -519,7 +519,7 @@ func (s *AdminService) GetAdminDeletePreview(ctx context.Context, targetAdminID,
 			a.created_at,
 			(SELECT COUNT(*) FROM audit_logs al WHERE al.actor_type = 'admin' AND al.actor_id = a.id),
 			(SELECT COUNT(*) FROM submissions sub WHERE sub.reviewed_by = a.id),
-			(SELECT COUNT(*) FROM registrations reg WHERE reg.payment_unlocked_by = a.id),
+			(SELECT COUNT(*) FROM registration_reviews rr WHERE rr.payment_unlocked_by = a.id),
 			(SELECT COUNT(*) FROM admin_sessions s WHERE s.admin_user_id = a.id AND s.revoked_at IS NULL AND s.expires_at > NOW())
 		FROM admin_users a
 		WHERE a.id = $1
@@ -838,16 +838,18 @@ func (s *AdminService) GetUserFullDetail(ctx context.Context, userID uuid.UUID) 
 			p.id, p.registration_id, r.registration_code, r.registration_type,
 			COALESCE(r.team_name, ''), r.registration_status, p.is_team_leader,
 			p.full_name, p.email, p.phone, p.participant_category,
-			COALESCE(p.college_name, ''), COALESCE(p.degree, ''), COALESCE(p.branch, ''),
-			COALESCE(p.current_year_of_study, ''), p.graduation_year,
-			COALESCE(p.college_city, ''), COALESCE(p.college_state, ''),
-			COALESCE(p.organisation, ''), COALESCE(p.designation, ''), p.experience_years,
-			COALESCE(p.industry_domain, ''), COALESCE(p.current_occupation, ''),
+			COALESCE(pa.college_name, ''), COALESCE(pa.degree, ''), COALESCE(pa.branch, ''),
+			COALESCE(pa.current_year_of_study, ''), pa.graduation_year,
+			COALESCE(pa.college_city, ''), COALESCE(pa.college_state, ''),
+			COALESCE(pp.organisation, ''), COALESCE(pp.designation, ''), pp.experience_years,
+			COALESCE(pp.industry_domain, ''), COALESCE(pp.current_occupation, ''),
 			COALESCE(p.primary_skills::text, '[]'), COALESCE(p.technical_background, ''),
 			COALESCE(p.portfolio_url, ''), COALESCE(p.github_url, ''), COALESCE(p.linkedin_url, ''),
 			p.city, p.state, p.country, p.created_at
 		FROM participants p
 		JOIN registrations r ON r.id = p.registration_id
+		LEFT JOIN participant_academic_profiles pa ON pa.participant_id = p.id
+		LEFT JOIN participant_professional_profiles pp ON pp.participant_id = p.id
 		WHERE p.user_id = $1 OR LOWER(p.email) = LOWER($2)
 		ORDER BY p.created_at DESC
 	`, userID, detail.Email)

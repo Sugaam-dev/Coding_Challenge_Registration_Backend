@@ -35,18 +35,12 @@ func NewRouter(d Dependencies) http.Handler {
 
 	r.Use(chimw.RequestID)
 	r.Use(middleware.RecoverJSON())
+	r.Use(chimw.Timeout(25 * time.Second))
 	if d.Metrics != nil {
 		r.Use(d.Metrics.Middleware)
 	}
 	r.Use(middleware.SecurityHeaders)
 	r.Use(middleware.MaxBodySize(1 << 20)) // 1 MiB limit
-
-	r.NotFound(func(w http.ResponseWriter, r *http.Request) {
-		httputil.Error(w, http.StatusNotFound, "ROUTE_NOT_FOUND", "The requested API endpoint does not exist.")
-	})
-	r.MethodNotAllowed(func(w http.ResponseWriter, r *http.Request) {
-		httputil.Error(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "HTTP method is not allowed for this endpoint.")
-	})
 
 	r.Use(cors.Handler(cors.Options{
 		AllowedOrigins:   d.Config.AllowedOrigins,
@@ -59,20 +53,38 @@ func NewRouter(d Dependencies) http.Handler {
 
 	r.Use(middleware.CSRFProtect(d.Config))
 
-	r.Route("/api/v1", func(api chi.Router) {
-		// Health check & Prometheus metrics
-		api.Get("/health", func(w http.ResponseWriter, r *http.Request) {
-			if d.HealthCheck != nil {
-				if err := d.HealthCheck(r); err != nil {
-					httputil.Error(w, http.StatusServiceUnavailable, "DB_UNAVAILABLE", "Database health check failed.")
-					return
-				}
-			}
-			httputil.JSON(w, http.StatusOK, map[string]string{
-				"status":      "ok",
-				"environment": d.Config.AppEnv,
-			})
+	livenessHandler := func(w http.ResponseWriter, r *http.Request) {
+		httputil.JSON(w, http.StatusOK, map[string]string{
+			"status":      "ok",
+			"environment": d.Config.AppEnv,
 		})
+	}
+	readinessHandler := func(w http.ResponseWriter, r *http.Request) {
+		if d.HealthCheck != nil {
+			if err := d.HealthCheck(r); err != nil {
+				httputil.Error(w, http.StatusServiceUnavailable, "DB_UNAVAILABLE", "Database readiness check failed.")
+				return
+			}
+		}
+		httputil.JSON(w, http.StatusOK, map[string]string{
+			"status":      "ready",
+			"environment": d.Config.AppEnv,
+		})
+	}
+	r.Get("/health", livenessHandler)
+	r.Get("/ready", readinessHandler)
+
+	r.NotFound(func(w http.ResponseWriter, r *http.Request) {
+		httputil.Error(w, http.StatusNotFound, "ROUTE_NOT_FOUND", "The requested API endpoint does not exist.")
+	})
+	r.MethodNotAllowed(func(w http.ResponseWriter, r *http.Request) {
+		httputil.Error(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "HTTP method is not allowed for this endpoint.")
+	})
+
+	r.Route("/api/v1", func(api chi.Router) {
+		// Health check, readiness probe & Prometheus metrics
+		api.Get("/health", readinessHandler)
+		api.Get("/ready", readinessHandler)
 		if d.Metrics != nil {
 			api.Get("/metrics", d.Metrics.Handler)
 		}
@@ -83,6 +95,7 @@ func NewRouter(d Dependencies) http.Handler {
 			pub.Get("/events/current", d.Public.GetEvent)
 			pub.Get("/challenges", d.Public.ListChallenges)
 			pub.Get("/challenges/{slug}", d.Public.GetChallenge)
+			pub.Get("/institutions/custom", d.Public.ListCustomInstitutions)
 			pub.With(middleware.RateLimit(d.Cache, "contact", 10, time.Minute, d.Config)).Post("/contact", d.Public.SubmitContact)
 			pub.With(middleware.RateLimit(d.Cache, "analytics", 60, time.Minute, d.Config)).Post("/analytics/track", d.Analytics.Track)
 		})
@@ -136,6 +149,7 @@ func NewRouter(d Dependencies) http.Handler {
 			rr.Use(middleware.RateLimit(d.Cache, "reg_read", 120, time.Minute, d.Config))
 			rr.Get("/draft", d.Registration.GetDraft)
 			rr.With(middleware.RateLimit(d.Cache, "reg_draft", 60, time.Minute, d.Config)).Put("/draft", d.Registration.SaveDraft)
+			rr.With(middleware.RateLimit(d.Cache, "reg_check", 60, time.Minute, d.Config)).Post("/check-participants", d.Registration.CheckParticipants)
 			rr.With(middleware.RateLimit(d.Cache, "reg_submit", 10, 5*time.Minute, d.Config)).Post("/", d.Registration.SubmitRegistration)
 			rr.Get("/me", d.Registration.GetMyRegistrations)
 			rr.Get("/{id}", d.Registration.GetRegistration)
@@ -147,6 +161,12 @@ func NewRouter(d Dependencies) http.Handler {
 
 		// Payment routes
 		api.Route("/payments", func(pr chi.Router) {
+			pr.Use(func(next http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Cache-Control", "no-store")
+					next.ServeHTTP(w, r)
+				})
+			})
 			pr.With(middleware.RateLimit(d.Cache, "pay_webhook", 120, time.Minute, d.Config)).Post("/webhook", d.Payment.Webhook)
 			pr.Group(func(authPay chi.Router) {
 				authPay.Use(middleware.RequireParticipant(d.Config, d.AuthService.IsParticipantSessionActive))
@@ -185,14 +205,21 @@ func NewRouter(d Dependencies) http.Handler {
 					readers.Get("/challenges", d.Admin.ListAllChallenges)
 					readers.Get("/challenge-categories", d.Admin.ListCategories)
 					readers.Get("/submissions", d.Admin.ListSubmissions)
+					readers.Get("/event-faqs", d.Admin.ListEventFAQs)
+					readers.Get("/event-timeline", d.Admin.ListEventTimelineStages)
+					readers.Get("/event-prizes", d.Admin.ListEventPrizes)
+					readers.Get("/event-tiers", d.Admin.ListEventTiers)
 				})
 
-				// Financial records & reconciliation restricted to Super Admin & Finance Manager
+				// Financial records, reconciliation, refunds & exceptions restricted to Super Admin & Finance Manager
 				prot.With(middleware.RequireAdminRole(
 					models.RoleSuperAdmin, models.RoleFinanceManager,
 				)).Group(func(fin chi.Router) {
 					fin.Get("/payments", d.Admin.ListPayments)
+					fin.Get("/payments/exceptions", d.Admin.ListPaymentExceptions)
+					fin.Post("/payments/exceptions/{id}/resolve", d.Admin.ResolvePaymentException)
 					fin.Post("/payments/{order_id}/reconcile", d.Admin.ReconcilePayment)
+					fin.Post("/payments/{order_id}/refund", d.Admin.InitiateRefund)
 				})
 
 				// Dedicated Pricing Tiers, Prizes & Payment Access Gate endpoints (Super Admin, Event Manager, Finance Manager)
@@ -200,17 +227,29 @@ func NewRouter(d Dependencies) http.Handler {
 					models.RoleSuperAdmin, models.RoleEventManager, models.RoleFinanceManager,
 				)).Group(func(pricing chi.Router) {
 					pricing.Put("/event-tiers", d.Admin.UpdateEventTiers)
+					pricing.Post("/event-tiers", d.Admin.CreateEventTier)
+					pricing.Put("/event-tiers/{id}", d.Admin.UpdateEventTier)
+					pricing.Delete("/event-tiers/{id}", d.Admin.DeleteEventTier)
 					pricing.Put("/event-prizes", d.Admin.UpdateEventPrizes)
+					pricing.Post("/event-prizes", d.Admin.CreateEventPrize)
+					pricing.Put("/event-prizes/{id}", d.Admin.UpdateEventPrize)
+					pricing.Delete("/event-prizes/{id}", d.Admin.DeleteEventPrize)
 					pricing.Post("/registrations/{id}/payment-access", d.Admin.UpdatePaymentAccess)
 					pricing.Post("/registrations/bulk-payment-access", d.Admin.BulkUpdatePaymentAccess)
 				})
 
-				// Event configuration, timeline, challenges, categories, submissions, inquiries & notifications restricted to Super Admin & Event Manager
+				// Event configuration, FAQs, timeline, challenges, categories, submissions, inquiries & notifications restricted to Super Admin & Event Manager
 				prot.With(middleware.RequireAdminRole(
 					models.RoleSuperAdmin, models.RoleEventManager,
 				)).Group(func(evt chi.Router) {
 					evt.Put("/event-config", d.Admin.UpdateEventConfig)
+					evt.Post("/event-faqs", d.Admin.CreateEventFAQ)
+					evt.Put("/event-faqs/{id}", d.Admin.UpdateEventFAQ)
+					evt.Delete("/event-faqs/{id}", d.Admin.DeleteEventFAQ)
 					evt.Put("/event-timeline", d.Admin.UpdateEventTimeline)
+					evt.Post("/event-timeline", d.Admin.CreateEventTimelineStage)
+					evt.Put("/event-timeline/{id}", d.Admin.UpdateEventTimelineStage)
+					evt.Delete("/event-timeline/{id}", d.Admin.DeleteEventTimelineStage)
 					evt.Post("/challenge-categories", d.Admin.CreateCategory)
 					evt.Put("/challenge-categories/{slug}", d.Admin.UpdateCategory)
 					evt.Delete("/challenge-categories/{slug}", d.Admin.DeleteCategory)

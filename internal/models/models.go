@@ -57,9 +57,10 @@ type Event struct {
 	Organiser            string          `json:"organiser"`
 	Tagline              string          `json:"tagline"`
 	Description          string          `json:"description"`
-	IsRegistrationOpen      bool            `json:"is_registration_open"`
-	PaymentApprovalRequired bool            `json:"payment_approval_required"`
-	RegistrationCapacity    *int            `json:"registration_capacity,omitempty"`
+	IsRegistrationOpen          bool            `json:"is_registration_open"`
+	PaymentApprovalRequired     bool            `json:"payment_approval_required"`
+	MaxChallengesPerParticipant int             `json:"max_challenges_per_participant"`
+	RegistrationCapacity        *int            `json:"registration_capacity,omitempty"`
 	RegistrationDeadline *time.Time      `json:"registration_deadline,omitempty"`
 	EventStartDate       *time.Time      `json:"event_start_date,omitempty"`
 	FinaleDate           *time.Time      `json:"finale_date,omitempty"`
@@ -115,6 +116,53 @@ type TimelineStage struct {
 	Window      string `json:"window"`
 	Description string `json:"description"`
 	DeadlineAt  string `json:"deadline_at,omitempty"`
+}
+
+type EventFAQItem struct {
+	ID        uuid.UUID `json:"id"`
+	EventID   uuid.UUID `json:"event_id"`
+	Question  string    `json:"q"`
+	Answer    string    `json:"a"`
+	SortOrder int       `json:"sort_order"`
+}
+
+type EventTimelineItem struct {
+	ID          uuid.UUID `json:"id"`
+	EventID     uuid.UUID `json:"event_id"`
+	Stage       string    `json:"stage"`
+	Title       string    `json:"title"`
+	Window      string    `json:"window"`
+	Description string    `json:"description"`
+	DeadlineAt  string    `json:"deadline_at,omitempty"`
+	SortOrder   int       `json:"sort_order"`
+}
+
+type EventPrizeItem struct {
+	ID        uuid.UUID `json:"id"`
+	EventID   uuid.UUID `json:"event_id"`
+	Rank      int       `json:"rank"`
+	Title     string    `json:"title"`
+	AmountINR int       `json:"amount_inr"`
+	Status    string    `json:"status"`
+	SortOrder int       `json:"sort_order"`
+}
+
+type EventTierItem struct {
+	ID                  uuid.UUID `json:"id"`
+	EventID             uuid.UUID `json:"event_id"`
+	Code                string    `json:"code"`
+	Label               string    `json:"label"`
+	TeamSize            int       `json:"team_size"`
+	InitialBaseFeeINR   int       `json:"initial_base_fee_inr"`
+	SelectionBaseFeeINR int       `json:"selection_base_fee_inr"`
+	InitialGSTINR       int       `json:"initial_gst_inr"`
+	InitialFeeINR       int       `json:"initial_fee_inr"`
+	SelectionGSTINR     int       `json:"selection_gst_inr"`
+	SelectionFeeINR     int       `json:"selection_fee_inr"`
+	FeeINR              int       `json:"fee_inr"`
+	Description         string    `json:"description"`
+	IsActive            bool      `json:"is_active"`
+	SortOrder           int       `json:"sort_order"`
 }
 
 type ChallengeCategory struct {
@@ -291,22 +339,55 @@ type RegistrationDraft struct {
 	UpdatedAt            time.Time       `json:"updated_at"`
 }
 
+type PaymentRefund struct {
+	ID           uuid.UUID  `json:"id"`
+	PaymentID    uuid.UUID  `json:"payment_id"`
+	RefundID     string     `json:"refund_id"`
+	CFRefundID   string     `json:"cf_refund_id,omitempty"`
+	Amount       int        `json:"amount"`
+	Currency     string     `json:"currency"`
+	RefundStatus string     `json:"refund_status"`
+	Reason       string     `json:"reason,omitempty"`
+	InitiatedBy  *uuid.UUID `json:"initiated_by,omitempty"`
+	RefundedAt   *time.Time `json:"refunded_at,omitempty"`
+	CreatedAt    time.Time  `json:"created_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
+}
+
 type Payment struct {
-	ID                uuid.UUID  `json:"id"`
-	RegistrationID    uuid.UUID  `json:"registration_id"`
-	OrderID           string     `json:"order_id"`
-	TransactionID     string     `json:"transaction_id,omitempty"`
-	Amount            int        `json:"amount"`
-	Currency          string     `json:"currency"`
-	Provider          string     `json:"provider"`
-	PaymentStage      string     `json:"payment_stage"`
-	PaymentStatus     string     `json:"payment_status"`
-	ProviderReference string     `json:"provider_reference,omitempty"`
-	ProviderSessionID string     `json:"provider_session_id,omitempty"`
-	FailureReason     string     `json:"failure_reason,omitempty"`
-	VerifiedAt        *time.Time `json:"verified_at,omitempty"`
-	CreatedAt         time.Time  `json:"created_at"`
-	UpdatedAt         time.Time  `json:"updated_at"`
+	ID                uuid.UUID       `json:"id"`
+	RegistrationID    uuid.UUID       `json:"registration_id"`
+	OrderID           string          `json:"order_id"`
+	TransactionID     string          `json:"transaction_id,omitempty"`
+	Amount            int             `json:"amount"`
+	Currency          string          `json:"currency"`
+	Provider          string          `json:"provider"`
+	PaymentStage      string          `json:"payment_stage"`
+	PaymentStatus     string          `json:"payment_status"`
+	ProviderReference string          `json:"provider_reference,omitempty"`
+	ProviderSessionID string          `json:"provider_session_id,omitempty"`
+	FailureReason     string          `json:"failure_reason,omitempty"`
+	RefundID          string          `json:"refund_id,omitempty"`
+	RefundAmount      int             `json:"refund_amount,omitempty"`
+	RefundedAt        *time.Time      `json:"refunded_at,omitempty"`
+	Refunds           []PaymentRefund `json:"refunds,omitempty"`
+	VerifiedAt        *time.Time      `json:"verified_at,omitempty"`
+	CreatedAt         time.Time       `json:"created_at"`
+	UpdatedAt         time.Time       `json:"updated_at"`
+}
+
+type PaymentException struct {
+	ID             uuid.UUID  `json:"id"`
+	PaymentID      *uuid.UUID `json:"payment_id,omitempty"`
+	RegistrationID *uuid.UUID `json:"registration_id,omitempty"`
+	OrderID        string     `json:"order_id"`
+	EvidenceRef    string     `json:"evidence_ref,omitempty"`
+	Code           string     `json:"code"`
+	Details        string     `json:"details"`
+	ResolvedAt     *time.Time `json:"resolved_at,omitempty"`
+	ResolvedBy     *uuid.UUID `json:"resolved_by,omitempty"`
+	ResolutionNote string     `json:"resolution_note,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
 }
 
 type Submission struct {
