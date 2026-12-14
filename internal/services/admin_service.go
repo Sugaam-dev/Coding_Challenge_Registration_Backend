@@ -451,13 +451,13 @@ func (s *AdminService) ExportRegistrationsCSV(ctx context.Context, f Registratio
 	var buf bytes.Buffer
 	w := csv.NewWriter(&buf)
 	_ = w.Write([]string{
-		"Registration ID", "Challenge", "Type", "Team Size", "Team Name",
-		"Leader Name", "Leader Email", "Leader Phone", "Leader Category",
-		"Leader City", "Leader State", "Leader Country",
-		"Leader College / University", "Leader Degree", "Leader Branch", "Leader Study Year", "Leader Graduation Year", "Leader College City", "Leader College State",
-		"Leader Organisation", "Leader Designation", "Leader Experience (Yrs)", "Leader Industry Domain", "Leader Occupation",
-		"Team Members Details",
-		"Primary Languages", "Technical Skills", "Tech Stack", "Team GitHub URL", "Team LinkedIn URL", "Initial Solution Approach",
+		"Registration ID", "Challenge", "Type", "Participant / Team Size", "Team / Entry Name",
+		"Participant / Leader Name", "Participant / Leader Email", "Participant / Leader Phone", "Category",
+		"City", "State", "Country",
+		"College / University", "Degree", "Branch", "Study Year", "Graduation Year", "College City", "College State",
+		"Organisation", "Designation", "Experience (Yrs)", "Industry Domain", "Occupation",
+		"Additional Team Members Details",
+		"Primary Languages", "Technical Skills", "Tech Stack", "GitHub URL", "LinkedIn URL", "Initial Solution Approach",
 		"Total Fee (INR)", "GST Rate (%)", "Initial Base Fee (INR)", "Initial GST (INR)", "Initial Fee (INR)", "Selection Fee (INR)",
 		"Intent Score", "Payment Readiness", "Fee Commitment Accepted", "Willing To Pay", "Willingness Note",
 		"Payment Unlocked", "Payment Due At (UTC)",
@@ -498,12 +498,17 @@ func (s *AdminService) ExportRegistrationsCSV(ctx context.Context, f Registratio
 				m.fullName, m.email, m.phone, m.category, affiliation, m.city, m.state))
 		}
 
+		displayTeamName := it.teamName
+		if strings.EqualFold(it.registrationType, "solo") && (displayTeamName == "" || strings.EqualFold(displayTeamName, leader.fullName)) {
+			displayTeamName = "Individual (Solo)"
+		}
+
 		_ = w.Write([]string{
 			sanitizeCSVCell(it.registrationCode),
 			sanitizeCSVCell(it.challengeSector),
 			sanitizeCSVCell(it.registrationType),
 			fmt.Sprintf("%d", it.teamSize),
-			sanitizeCSVCell(it.teamName),
+			sanitizeCSVCell(displayTeamName),
 			sanitizeCSVCell(leader.fullName),
 			sanitizeCSVCell(it.leaderEmail),
 			sanitizeCSVCell(leader.phone),
@@ -938,13 +943,27 @@ func (s *AdminService) AdminUpdatePaymentAccess(ctx context.Context, regID uuid.
 		if displayTeam == "" {
 			displayTeam = regCode
 		}
+		primaryName := displayTeam
+		for _, m := range reg.Participants {
+			if m.IsTeamLeader && strings.TrimSpace(m.FullName) != "" {
+				primaryName = strings.TrimSpace(m.FullName)
+				break
+			}
+		}
+		if primaryName == displayTeam && len(reg.Participants) > 0 && strings.TrimSpace(reg.Participants[0].FullName) != "" {
+			primaryName = strings.TrimSpace(reg.Participants[0].FullName)
+		}
 		sendToSquad := func(key notifications.TemplateKey, payload map[string]string) {
+			if payload == nil {
+				payload = map[string]string{}
+			}
+			payload["registration_type"] = reg.RegistrationType
 			if len(reg.Participants) > 0 {
 				for _, m := range reg.Participants {
 					s.notif.SendTemplate(ctx, m.Email, m.FullName, key, payload)
 				}
 			} else {
-				s.notif.SendTemplate(ctx, leaderEmail, displayTeam, key, payload)
+				s.notif.SendTemplate(ctx, leaderEmail, primaryName, key, payload)
 			}
 		}
 
@@ -975,8 +994,9 @@ func (s *AdminService) AdminUpdatePaymentAccess(ctx context.Context, regID uuid.
 				"note":              note,
 			})
 		case "request_willingness":
-			s.notif.SendTemplate(ctx, leaderEmail, displayTeam, notifications.TplPaymentWillingnessCheck, map[string]string{
+			s.notif.SendTemplate(ctx, leaderEmail, primaryName, notifications.TplPaymentWillingnessCheck, map[string]string{
 				"registration_code": regCode,
+				"registration_type": reg.RegistrationType,
 				"team_name":         displayTeam,
 				"initial_fee":       fmt.Sprintf("%d", feeAmount),
 				"selection_fee":     fmt.Sprintf("%d", reg.SelectionFeeINR),

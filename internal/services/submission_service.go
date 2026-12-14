@@ -81,14 +81,16 @@ func (s *SubmissionService) UpsertParticipantSubmission(ctx context.Context, reg
 		return nil, ErrSubmissionForbidden
 	}
 
-	var regStatus, selStatus, leaderEmail, teamName, regCode string
+	var regStatus, selStatus, leaderEmail, leaderName, regType, regCode string
 	var initFee, selFee, initPaid, selPaid int
 	var eventID uuid.UUID
 	err = s.pool.QueryRow(ctx, `
-		SELECT event_id, registration_status, selection_status, team_leader_email, COALESCE(team_name, ''), registration_code,
-		       initial_fee_inr, selection_fee_inr, initial_paid_amount, selection_paid_amount
-		FROM registrations WHERE id = $1
-	`, regID).Scan(&eventID, &regStatus, &selStatus, &leaderEmail, &teamName, &regCode, &initFee, &selFee, &initPaid, &selPaid)
+		SELECT r.event_id, r.registration_status, r.selection_status, r.team_leader_email,
+		       COALESCE((SELECT p.full_name FROM participants p WHERE p.registration_id = r.id AND p.is_team_leader = TRUE LIMIT 1), ''),
+		       r.registration_type, r.registration_code,
+		       r.initial_fee_inr, r.selection_fee_inr, r.initial_paid_amount, r.selection_paid_amount
+		FROM registrations r WHERE r.id = $1
+	`, regID).Scan(&eventID, &regStatus, &selStatus, &leaderEmail, &leaderName, &regType, &regCode, &initFee, &selFee, &initPaid, &selPaid)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrRegistrationNotFound
@@ -171,14 +173,15 @@ func (s *SubmissionService) UpsertParticipantSubmission(ctx context.Context, reg
 		return nil, err
 	}
 	if s.notif != nil && leaderEmail != "" {
-		name := teamName
+		name := strings.TrimSpace(leaderName)
 		if name == "" {
-			name = regCode
+			name = "Participant"
 		}
 		_ = s.notif.SendTemplate(ctx, leaderEmail, name, notifications.TplSubmissionReceived, map[string]string{
 			"round_number":      fmt.Sprintf("%d", in.RoundNumber),
 			"title":             title,
 			"registration_code": regCode,
+			"registration_type": regType,
 		})
 	}
 	return &sub, nil
@@ -339,14 +342,16 @@ func (s *SubmissionService) ReviewAdmin(ctx context.Context, subID, adminID uuid
 		return nil, err
 	}
 
-	var leaderEmail, teamName, regCode, challengeTitle string
+	var leaderEmail, leaderName, regType, regCode, challengeTitle string
 	var selFee int
 	_ = s.pool.QueryRow(ctx, `
-		SELECT r.team_leader_email, COALESCE(r.team_name, ''), r.registration_code, c.title, r.selection_fee_inr
+		SELECT r.team_leader_email,
+		       COALESCE((SELECT p.full_name FROM participants p WHERE p.registration_id = r.id AND p.is_team_leader = TRUE LIMIT 1), ''),
+		       r.registration_type, r.registration_code, c.title, r.selection_fee_inr
 		FROM registrations r
 		JOIN challenges c ON c.id = r.challenge_id
 		WHERE r.id = $1
-	`, sub.RegistrationID).Scan(&leaderEmail, &teamName, &regCode, &challengeTitle, &selFee)
+	`, sub.RegistrationID).Scan(&leaderEmail, &leaderName, &regType, &regCode, &challengeTitle, &selFee)
 
 	type squadRecipient struct {
 		email string
@@ -368,7 +373,7 @@ func (s *SubmissionService) ReviewAdmin(ctx context.Context, subID, adminID uuid
 		pRows.Close()
 	}
 	if len(recipients) == 0 && leaderEmail != "" {
-		recipients = append(recipients, squadRecipient{email: leaderEmail, name: teamName})
+		recipients = append(recipients, squadRecipient{email: leaderEmail, name: leaderName})
 	}
 
 	scoreStr := ""
@@ -381,6 +386,10 @@ func (s *SubmissionService) ReviewAdmin(ctx context.Context, subID, adminID uuid
 		if s.notif == nil {
 			return
 		}
+		if vars == nil {
+			vars = map[string]string{}
+		}
+		vars["registration_type"] = regType
 		for _, rec := range recipients {
 			_ = s.notif.SendTemplate(ctx, rec.email, rec.name, key, vars)
 		}
@@ -394,8 +403,12 @@ func (s *SubmissionService) ReviewAdmin(ctx context.Context, subID, adminID uuid
 		}
 		sendToSquad(notifications.TplShortlistingAnnouncement, map[string]string{"message": msg})
 	case "FINALIST":
+		finalistMsg := "Congratulations! Your team has been selected for the Grand Finale (Round 3 Live Demo)."
+		if strings.EqualFold(regType, "solo") {
+			finalistMsg = "Congratulations! Your individual solution has been selected for the Grand Finale (Round 3 Live Demo)."
+		}
 		sendToSquad(notifications.TplFinaleInvitation, map[string]string{
-			"message": "Congratulations! Your team has been selected for the Grand Finale (Round 3 Live Demo).",
+			"message": finalistMsg,
 		})
 	case "WINNER":
 		sendToSquad(notifications.TplWinnerAnnouncement, map[string]string{

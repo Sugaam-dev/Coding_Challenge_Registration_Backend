@@ -144,8 +144,15 @@ func (d *DummyProvider) CreateOrder(ctx context.Context, req OrderRequest) (*Ord
 	}, nil
 }
 
+func (d *DummyProvider) isSimulationEnabled() bool {
+	if !d.cfg.EnableDummyPaymentSim {
+		return false
+	}
+	return !d.cfg.IsProduction() || strings.EqualFold(strings.TrimSpace(d.cfg.PaymentProvider), "dummy")
+}
+
 func (d *DummyProvider) VerifyPayment(ctx context.Context, req VerificationRequest) (*VerificationResult, error) {
-	if !d.cfg.EnableDummyPaymentSim || d.cfg.IsProduction() {
+	if !d.isSimulationEnabled() {
 		return nil, errors.New("dummy payment simulation is disabled in this environment")
 	}
 
@@ -197,8 +204,8 @@ func (d *DummyProvider) FetchOrderStatus(ctx context.Context, orderID string) (*
 }
 
 func (d *DummyProvider) VerifyWebhookSignature(headers map[string]string, body []byte) (*WebhookEvent, error) {
-	if d.cfg.IsProduction() || !d.cfg.EnableDummyPaymentSim {
-		return nil, errors.New("dummy webhook disabled in production")
+	if !d.isSimulationEnabled() {
+		return nil, errors.New("dummy webhook disabled in this environment")
 	}
 	var evt WebhookEvent
 	if err := json.Unmarshal(body, &evt); err != nil {
@@ -216,7 +223,7 @@ func (d *DummyProvider) VerifyWebhookSignature(headers map[string]string, body [
 }
 
 func (d *DummyProvider) CreateRefund(ctx context.Context, req RefundRequest) (*RefundResult, error) {
-	if !d.cfg.EnableDummyPaymentSim || d.cfg.IsProduction() {
+	if !d.isSimulationEnabled() {
 		return nil, errors.New("dummy refund simulation is disabled in this environment")
 	}
 	res := &RefundResult{

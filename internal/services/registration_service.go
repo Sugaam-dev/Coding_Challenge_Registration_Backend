@@ -898,8 +898,12 @@ func (s *RegistrationService) CreateOrUpdatePendingRegistration(ctx context.Cont
 	skillsJSON, _ := json.Marshal(in.TeamInfo.TechnicalSkills)
 	stackJSON, _ := json.Marshal(in.TeamInfo.TechStack)
 	teamName := strings.TrimSpace(in.TeamInfo.TeamName)
-	if teamName == "" && in.RegistrationType == "solo" {
-		teamName = strings.TrimSpace(in.Participants[0].FullName)
+	teamRecordName := teamName
+	if strings.EqualFold(in.RegistrationType, "solo") {
+		teamName = ""
+		if teamRecordName == "" {
+			teamRecordName = strings.TrimSpace(in.Participants[0].FullName) + " (Solo)"
+		}
 	}
 
 	var teamID uuid.UUID
@@ -910,7 +914,7 @@ func (s *RegistrationService) CreateOrUpdatePendingRegistration(ctx context.Cont
 				name = $2, primary_languages = $3, technical_skills = $4, tech_stack = $5,
 				github_url = $6, linkedin_url = $7, updated_at = NOW()
 			WHERE id = $1
-		`, teamID, teamName, string(langsJSON), string(skillsJSON), string(stackJSON),
+		`, teamID, teamRecordName, string(langsJSON), string(skillsJSON), string(stackJSON),
 			strings.TrimSpace(in.TeamInfo.GitHubURL), strings.TrimSpace(in.TeamInfo.LinkedInURL))
 		if err != nil {
 			return nil, err
@@ -920,7 +924,7 @@ func (s *RegistrationService) CreateOrUpdatePendingRegistration(ctx context.Cont
 			INSERT INTO teams (event_id, name, primary_languages, technical_skills, tech_stack, github_url, linkedin_url)
 			VALUES ($1, $2, $3, $4, $5, $6, $7)
 			RETURNING id
-		`, ev.ID, teamName, string(langsJSON), string(skillsJSON), string(stackJSON),
+		`, ev.ID, teamRecordName, string(langsJSON), string(skillsJSON), string(stackJSON),
 			strings.TrimSpace(in.TeamInfo.GitHubURL), strings.TrimSpace(in.TeamInfo.LinkedInURL)).Scan(&teamID)
 		if err != nil {
 			return nil, err
@@ -1051,6 +1055,14 @@ func (s *RegistrationService) CreateOrUpdatePendingRegistration(ctx context.Cont
 		var uid *uuid.UUID
 		if p.IsTeamLeader {
 			uid = &leaderUserID
+			// Backfill user account profile if they originally signed in via passwordless Email OTP.
+			_, _ = tx.Exec(ctx, `
+				UPDATE users
+				SET full_name = COALESCE(NULLIF(full_name, ''), NULLIF($2, '')),
+				    phone = COALESCE(NULLIF(phone, ''), NULLIF($3, '')),
+				    updated_at = NOW()
+				WHERE id = $1
+			`, leaderUserID, strings.TrimSpace(p.FullName), strings.TrimSpace(p.Phone))
 		}
 		var partID uuid.UUID
 		err = tx.QueryRow(ctx, `
@@ -1143,6 +1155,7 @@ func (s *RegistrationService) CreateOrUpdatePendingRegistration(ctx context.Cont
 		for _, p := range in.Participants {
 			_ = s.notif.SendTemplate(ctx, p.Email, p.FullName, notifications.TplApplicationSubmitted, map[string]string{
 				"registration_code": regCode,
+				"registration_type": in.RegistrationType,
 				"challenge":         ch.Title,
 				"initial_fee":       fmt.Sprintf("%d", initialFee),
 			})
@@ -1577,20 +1590,22 @@ func (s *RegistrationService) ExpireOverduePaymentWindows(ctx context.Context) (
 		  AND rr.payment_due_at IS NOT NULL
 		  AND rr.payment_due_at < NOW()
 		  AND r.payment_status <> 'SUCCESS'
-		RETURNING r.id, r.team_leader_email, COALESCE(r.team_name, ''), r.registration_code
+		RETURNING r.id, r.team_leader_email,
+		          COALESCE((SELECT p.full_name FROM participants p WHERE p.registration_id = r.id AND p.is_team_leader = TRUE LIMIT 1), r.team_leader_email),
+		          r.registration_type, r.registration_code
 	`)
 	if err != nil {
 		return 0, err
 	}
 
 	type expiredItem struct {
-		id                    uuid.UUID
-		email, teamName, code string
+		id                                 uuid.UUID
+		email, fullName, regType, code     string
 	}
 	var expired []expiredItem
 	for rows.Next() {
 		var it expiredItem
-		if scanErr := rows.Scan(&it.id, &it.email, &it.teamName, &it.code); scanErr == nil {
+		if scanErr := rows.Scan(&it.id, &it.email, &it.fullName, &it.regType, &it.code); scanErr == nil {
 			expired = append(expired, it)
 		}
 	}
@@ -1611,8 +1626,9 @@ func (s *RegistrationService) ExpireOverduePaymentWindows(ctx context.Context) (
 
 	for _, it := range expired {
 		if s.notif != nil {
-			_ = s.notif.SendTemplate(ctx, it.email, it.teamName, notifications.TplPaymentExpired, map[string]string{
+			_ = s.notif.SendTemplate(ctx, it.email, it.fullName, notifications.TplPaymentExpired, map[string]string{
 				"registration_code": it.code,
+				"registration_type": it.regType,
 				"reason":            "Your payment window deadline passed before payment was completed.",
 			})
 		}

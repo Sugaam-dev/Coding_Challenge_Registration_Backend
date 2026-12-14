@@ -272,9 +272,14 @@ func GenerateRegistrationPDF(ev *models.Event, reg *models.Registration, cfgOpt 
 		return nil, err
 	}
 
-	pdfDrawCard(&pdf, rightColX, cardY, colW, cardH, "BILLED TO (SQUAD / LEADER)")
+	isSolo := strings.EqualFold(reg.RegistrationType, "solo") || reg.TeamSize == 1
+	billedCardTitle := "BILLED TO (TEAM & LEADER)"
+	if isSolo {
+		billedCardTitle = "BILLED TO (INDIVIDUAL)"
+	}
+	pdfDrawCard(&pdf, rightColX, cardY, colW, cardH, billedCardTitle)
 	billedTitle := leaderName
-	if reg.TeamName != "" && !strings.EqualFold(reg.TeamName, leaderName) {
+	if !isSolo && reg.TeamName != "" && !strings.EqualFold(reg.TeamName, leaderName) {
 		billedTitle = fmt.Sprintf("%s (%s)", leaderName, reg.TeamName)
 	}
 	locStr := pdfJoinNonEmpty(", ", leaderCity, leaderState, leaderCountry)
@@ -454,7 +459,11 @@ func GenerateRegistrationPDF(ev *models.Event, reg *models.Registration, cfgOpt 
 		curY = 36
 	}
 	pdfFillRect(&pdf, leftX, curY, fullW, 20, 10, 19, 42)
-	if err := pdfDrawTextAt(&pdf, "GoBold", 7.8, 255, 255, 255, leftX+10, curY+13, "REGISTERED PARTICIPANT / SQUAD ROSTER", 0); err != nil {
+	rosterTitle := "REGISTERED TEAM ROSTER"
+	if isSolo {
+		rosterTitle = "REGISTERED PARTICIPANT DETAILS"
+	}
+	if err := pdfDrawTextAt(&pdf, "GoBold", 7.8, 255, 255, 255, leftX+10, curY+13, rosterTitle, 0); err != nil {
 		return nil, err
 	}
 	if err := pdfDrawTextAt(&pdf, "GoBold", 7.8, 255, 255, 255, leftX+220, curY+13, "EMAIL", 0); err != nil {
@@ -479,7 +488,9 @@ func GenerateRegistrationPDF(ev *models.Event, reg *models.Registration, cfgOpt 
 		}
 		pdfBoxRect(&pdf, leftX, curY, fullW, 18, bg, bg, 252, 226, 232, 240, 0.7)
 		role := "Member"
-		if p.IsTeamLeader {
+		if isSolo {
+			role = "Individual"
+		} else if p.IsTeamLeader {
 			role = "Leader"
 		}
 		loc := pdfJoinNonEmpty(", ", p.City, p.State)

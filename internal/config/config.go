@@ -253,17 +253,23 @@ func Load() (*Config, error) {
 	}
 
 	if isProd {
-		if cfg.EnableDummyPaymentSim {
-			return nil, fmt.Errorf("security violation: dummy payment simulation cannot be enabled in production")
-		}
-		if cfg.PaymentProvider != "cashfree" {
-			return nil, fmt.Errorf("configuration error: production requires PAYMENT_PROVIDER=cashfree (got %q)", cfg.PaymentProvider)
-		}
-		if cfg.CashfreeAppID == "" || cfg.CashfreeSecretKey == "" || cfg.CashfreeWebhookSecret == "" {
-			return nil, fmt.Errorf("configuration error: production Cashfree requires CASHFREE_APP_ID, CASHFREE_SECRET_KEY, and CASHFREE_WEBHOOK_SECRET")
-		}
-		if cfg.CashfreeEnv != "production" && cfg.CashfreeEnv != "prod" {
-			return nil, fmt.Errorf("security violation: production requires CASHFREE_ENV=production (got %q)", cfg.CashfreeEnv)
+		switch cfg.PaymentProvider {
+		case "cashfree":
+			if cfg.EnableDummyPaymentSim {
+				return nil, fmt.Errorf("security violation: dummy payment simulation cannot be enabled when PAYMENT_PROVIDER=cashfree in production")
+			}
+			if cfg.CashfreeAppID == "" || cfg.CashfreeSecretKey == "" || cfg.CashfreeWebhookSecret == "" {
+				return nil, fmt.Errorf("configuration error: production Cashfree requires CASHFREE_APP_ID, CASHFREE_SECRET_KEY, and CASHFREE_WEBHOOK_SECRET")
+			}
+			if cfg.CashfreeEnv != "production" && cfg.CashfreeEnv != "prod" && cfg.CashfreeEnv != "sandbox" {
+				return nil, fmt.Errorf("security violation: production Cashfree requires CASHFREE_ENV=production or sandbox (got %q)", cfg.CashfreeEnv)
+			}
+		case "dummy":
+			if !cfg.EnableDummyPaymentSim {
+				return nil, fmt.Errorf("configuration error: PAYMENT_PROVIDER=dummy requires ENABLE_DUMMY_PAYMENT_SIMULATION=true")
+			}
+		default:
+			return nil, fmt.Errorf("configuration error: production requires PAYMENT_PROVIDER=cashfree or dummy (got %q)", cfg.PaymentProvider)
 		}
 		if !strings.HasPrefix(strings.ToLower(cfg.FrontendURL), "https://") {
 			return nil, fmt.Errorf("security violation: production FRONTEND_URL must use https://")

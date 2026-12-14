@@ -308,6 +308,22 @@ func TestFullEndToEndPostgreSQLFlows(t *testing.T) {
 	}
 	regID := regRes.Data.Registration.ID
 
+	// Verify OTP-created leader account received backfilled full_name and phone from Step 3 registration
+	meResp := doReq(client, "GET", "/api/v1/auth/me", nil)
+	var meBody struct {
+		Data struct {
+			User struct {
+				FullName string `json:"full_name"`
+				Phone    string `json:"phone"`
+			} `json:"user"`
+		} `json:"data"`
+	}
+	_ = json.NewDecoder(meResp.Body).Decode(&meBody)
+	meResp.Body.Close()
+	if meResp.StatusCode != 200 || meBody.Data.User.FullName != "Aarav Leader" || meBody.Data.User.Phone != "+919876543210" {
+		t.Fatalf("expected /auth/me profile backfilled from registration, got status=%d user=%+v", meResp.StatusCode, meBody.Data.User)
+	}
+
 	// 5b. Create-order blocked before admin unlocks payment
 	blockedOrd := doReq(client, "POST", "/api/v1/payments/create-order", map[string]string{"registration_id": regID})
 	blockedOrd.Body.Close()
@@ -719,5 +735,42 @@ func TestFullEndToEndPostgreSQLFlows(t *testing.T) {
 	adminPayWater.Body.Close()
 	if adminPayWater.StatusCode != 200 || len(adminPayBody.Data.Payments) != 1 || adminPayBody.Data.Payments[0].ChallengeSlug != "water" || adminPayBody.Data.Payments[0].ChallengeTitle == "" {
 		t.Fatalf("expected 1 filtered water payment with challenge_title, got status=%d body=%+v", adminPayWater.StatusCode, adminPayBody)
+	}
+
+	// 14. Admin Overview User Counts & Drill-Down Details API + Finance RBAC
+	ovDetailUsers := doSuperReq("GET", "/api/v1/admin/overview/details?metric=registered-users", nil)
+	var ovUsersBody struct {
+		Data struct {
+			Metric     string                   `json:"metric"`
+			RecordKind string                   `json:"record_kind"`
+			Total      int                      `json:"total"`
+			Items      []map[string]interface{} `json:"items"`
+		} `json:"data"`
+	}
+	_ = json.NewDecoder(ovDetailUsers.Body).Decode(&ovUsersBody)
+	ovDetailUsers.Body.Close()
+	if ovDetailUsers.StatusCode != 200 || ovUsersBody.Data.RecordKind != "users" || ovUsersBody.Data.Total < 2 {
+		t.Fatalf("expected registered-users overview details with >=2 accounts, got status=%d body=%+v", ovDetailUsers.StatusCode, ovUsersBody)
+	}
+
+	ovDetailStudents := doSuperReq("GET", "/api/v1/admin/overview/details?metric=college-students", nil)
+	var ovStudBody struct {
+		Data struct {
+			RecordKind string                   `json:"record_kind"`
+			Total      int                      `json:"total"`
+			Items      []map[string]interface{} `json:"items"`
+		} `json:"data"`
+	}
+	_ = json.NewDecoder(ovDetailStudents.Body).Decode(&ovStudBody)
+	ovDetailStudents.Body.Close()
+	if ovDetailStudents.StatusCode != 200 || ovStudBody.Data.RecordKind != "participants" || ovStudBody.Data.Total < 1 {
+		t.Fatalf("expected college-students overview details, got status=%d body=%+v", ovDetailStudents.StatusCode, ovStudBody)
+	}
+
+	// Analyst cannot read detailed payment order records via overview drilldown (403)
+	analystRevDenied := doAdminReq(analystClient, aCsrfBody.Data.CSRFToken, "GET", "/api/v1/admin/overview/details?metric=verified-revenue", nil)
+	analystRevDenied.Body.Close()
+	if analystRevDenied.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for analyst on verified-revenue drilldown, got %d", analystRevDenied.StatusCode)
 	}
 }

@@ -53,6 +53,23 @@ func NewPaymentService(pool *pgxpool.Pool, cfg *config.Config, provider payments
 	}
 }
 
+func (s *PaymentService) populateProviderEnv(p *models.Payment) {
+	if p == nil {
+		return
+	}
+	if strings.EqualFold(p.Provider, "cashfree") {
+		if s.cfg != nil && (strings.EqualFold(s.cfg.CashfreeEnv, "production") || strings.EqualFold(s.cfg.CashfreeEnv, "prod")) {
+			p.ProviderEnv = "production"
+		} else {
+			p.ProviderEnv = "sandbox"
+		}
+		return
+	}
+	if strings.EqualFold(p.Provider, "dummy") {
+		p.ProviderEnv = "test"
+	}
+}
+
 func (s *PaymentService) checkIdempotency(ctx context.Context, key, scope, reqHash string) (int, json.RawMessage, bool, error) {
 	if key == "" {
 		return 0, nil, false, nil
@@ -109,6 +126,7 @@ func (s *PaymentService) CreateOrder(ctx context.Context, registrationID uuid.UU
 	} else if hit {
 		var p models.Payment
 		if err := json.Unmarshal(cachedBody, &p); err == nil {
+			s.populateProviderEnv(&p)
 			return &p, nil
 		}
 	}
@@ -194,7 +212,12 @@ func (s *PaymentService) CreateOrder(ctx context.Context, registrationID uuid.UU
 			`, registrationID, regStatus)
 			_ = tx.Commit(ctx)
 			if s.notif != nil {
-				s.notif.SendTemplate(ctx, leaderEmail, leaderEmail, notifications.TplPaymentExpired, map[string]string{
+				var leaderFullName string
+				_ = s.pool.QueryRow(ctx, `SELECT COALESCE(full_name, '') FROM participants WHERE registration_id = $1 AND is_team_leader = TRUE LIMIT 1`, registrationID).Scan(&leaderFullName)
+				if strings.TrimSpace(leaderFullName) == "" {
+					leaderFullName = "Participant"
+				}
+				s.notif.SendTemplate(ctx, leaderEmail, leaderFullName, notifications.TplPaymentExpired, map[string]string{
 					"registration_code": regCode,
 					"challenge_title":   chTitle,
 				})
@@ -227,6 +250,7 @@ func (s *PaymentService) CreateOrder(ctx context.Context, registrationID uuid.UU
 	if err == nil {
 		if existingPay.PaymentStatus == "CREATED" && existingPay.Amount == payableAmount {
 			_ = tx.Commit(ctx)
+			s.populateProviderEnv(&existingPay)
 			return &existingPay, nil
 		}
 		if existingPay.PaymentStatus == "PENDING" {
@@ -255,6 +279,7 @@ func (s *PaymentService) CreateOrder(ctx context.Context, registrationID uuid.UU
 		if statusRes.Status == "PENDING" {
 			// If no bank/UPI transaction has started yet, allow resuming the active Cashfree checkout session.
 			if statusRes.TransactionID == "" && existingPay.ProviderSessionID != "" && existingPay.Amount == payableAmount {
+				s.populateProviderEnv(&existingPay)
 				return &existingPay, nil
 			}
 			return nil, ErrPendingPaymentExists
@@ -344,6 +369,7 @@ func (s *PaymentService) CreateOrder(ctx context.Context, registrationID uuid.UU
 			return nil, ErrPendingPaymentExists
 		}
 		_ = tx2.Commit(ctx)
+		s.populateProviderEnv(&racePay)
 		return &racePay, nil
 	}
 
@@ -375,6 +401,7 @@ func (s *PaymentService) CreateOrder(ctx context.Context, registrationID uuid.UU
 		return nil, err
 	}
 
+	s.populateProviderEnv(&pay)
 	s.saveIdempotency(ctx, idempotencyKey, "create_order", reqHash, 201, pay)
 	s.audit.Log(ctx, "user", nil, callerEmail, "payment_order_created", "payment", pay.OrderID, map[string]interface{}{
 		"registration_id": registrationID,
@@ -387,7 +414,7 @@ func (s *PaymentService) CreateOrder(ctx context.Context, registrationID uuid.UU
 }
 
 func (s *PaymentService) VerifyPayment(ctx context.Context, orderID, callerEmail, simulateOutcome, idempotencyKey, ip, ua string) (*models.Payment, *models.Registration, error) {
-	if simulateOutcome != "" && (!s.cfg.EnableDummyPaymentSim || s.cfg.IsProduction()) {
+	if simulateOutcome != "" && (!s.cfg.EnableDummyPaymentSim || s.provider == nil || s.provider.Name() != "dummy" || (s.cfg.IsProduction() && s.cfg.PaymentProvider != "dummy")) {
 		return nil, nil, ErrSimulationDisabled
 	}
 
@@ -732,6 +759,16 @@ func (s *PaymentService) applyPaymentStatusWithCompletion(ctx context.Context, o
 
 	// Send transactional notifications after commit
 	if reg != nil {
+		leaderName := reg.TeamLeaderEmail
+		for _, m := range reg.Participants {
+			if m.IsTeamLeader && strings.TrimSpace(m.FullName) != "" {
+				leaderName = strings.TrimSpace(m.FullName)
+				break
+			}
+		}
+		if leaderName == reg.TeamLeaderEmail && len(reg.Participants) > 0 && strings.TrimSpace(reg.Participants[0].FullName) != "" {
+			leaderName = strings.TrimSpace(reg.Participants[0].FullName)
+		}
 		stageLabel := "Round 1 Entry Fee"
 		if payStage == "SELECTION" {
 			stageLabel = "Round 2 Selection Fee"
@@ -756,13 +793,14 @@ func (s *PaymentService) applyPaymentStatusWithCompletion(ctx context.Context, o
 					)
 				}
 			} else {
-				s.notif.SendTemplate(ctx, reg.TeamLeaderEmail, reg.TeamName, notifications.TplPaymentSuccessful, map[string]string{
+				s.notif.SendTemplate(ctx, reg.TeamLeaderEmail, leaderName, notifications.TplPaymentSuccessful, map[string]string{
 					"amount":            fmt.Sprintf("%d", expectedAmount),
 					"order_id":          orderID,
 					"transaction_id":    txID,
 					"registration_code": reg.RegistrationCode,
 					"challenge_title":   reg.ChallengeTitle,
 					"payment_stage":     stageLabel,
+					"registration_type": reg.RegistrationType,
 				})
 				if payStage != "SELECTION" {
 					for _, member := range reg.Participants {
@@ -776,18 +814,20 @@ func (s *PaymentService) applyPaymentStatusWithCompletion(ctx context.Context, o
 				}
 			}
 		case "FAILED", "CANCELLED":
-			s.notif.SendTemplate(ctx, reg.TeamLeaderEmail, reg.TeamName, notifications.TplPaymentFailed, map[string]string{
+			s.notif.SendTemplate(ctx, reg.TeamLeaderEmail, leaderName, notifications.TplPaymentFailed, map[string]string{
 				"order_id":          orderID,
 				"registration_code": reg.RegistrationCode,
 				"challenge_title":   reg.ChallengeTitle,
 				"payment_stage":     stageLabel,
+				"registration_type": reg.RegistrationType,
 			})
 		case "PENDING":
-			s.notif.SendTemplate(ctx, reg.TeamLeaderEmail, reg.TeamName, notifications.TplPaymentPending, map[string]string{
+			s.notif.SendTemplate(ctx, reg.TeamLeaderEmail, leaderName, notifications.TplPaymentPending, map[string]string{
 				"order_id":          orderID,
 				"registration_code": reg.RegistrationCode,
 				"challenge_title":   reg.ChallengeTitle,
 				"payment_stage":     stageLabel,
+				"registration_type": reg.RegistrationType,
 			})
 		}
 	}
@@ -842,6 +882,7 @@ func (s *PaymentService) GetPaymentByOrderID(ctx context.Context, orderID string
 			}
 		}
 	}
+	s.populateProviderEnv(&pay)
 	return &pay, nil
 }
 

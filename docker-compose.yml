@@ -1,7 +1,10 @@
+name: pmrg-aicc
+
 services:
   postgres:
     image: postgres:16-alpine
-    container_name: pmrg_postgres
+    container_name: pmrg_aicc_postgres
+    profiles: ["local-db"]
     restart: unless-stopped
     environment:
       POSTGRES_USER: pmrg_user
@@ -10,7 +13,9 @@ services:
     ports:
       - "127.0.0.1:5433:5432"
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      - pmrg_aicc_postgres_data:/var/lib/postgresql/data
+    networks:
+      - pmrg_aicc_net
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U pmrg_user -d pmrg_challenge"]
       interval: 10s
@@ -19,13 +24,14 @@ services:
 
   redis:
     image: redis:7-alpine
-    container_name: pmrg_redis
+    container_name: pmrg_aicc_redis
     restart: unless-stopped
-    command: redis-server --appendonly yes
-    ports:
-      - "127.0.0.1:6379:6379"
+    command: redis-server --appendonly yes --maxmemory 128mb --maxmemory-policy allkeys-lru
+    # No host port published — isolated on pmrg_aicc_net so host port 6379 never conflicts with other VPS projects.
     volumes:
-      - redis_data:/data
+      - pmrg_aicc_redis_data:/data
+    networks:
+      - pmrg_aicc_net
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
@@ -36,7 +42,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: pmrg_backend
+    container_name: pmrg_aicc_backend
     restart: unless-stopped
     env_file:
       - .env
@@ -44,11 +50,18 @@ services:
       PORT: "8080"
       REDIS_URL: redis://redis:6379/0
     ports:
-      - "${PORT:-8080}:8080"
+      - "127.0.0.1:${BACKEND_HOST_PORT:-8086}:8080"
+    networks:
+      - pmrg_aicc_net
     depends_on:
       redis:
         condition: service_healthy
 
+networks:
+  pmrg_aicc_net:
+    name: pmrg_aicc_net
+    driver: bridge
+
 volumes:
-  postgres_data:
-  redis_data:
+  pmrg_aicc_postgres_data:
+  pmrg_aicc_redis_data:

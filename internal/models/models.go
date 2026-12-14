@@ -201,6 +201,38 @@ type NotificationRecord struct {
 	SentAt         *time.Time `json:"sent_at,omitempty"`
 }
 
+type ChallengePointItem struct {
+	ID          uuid.UUID `json:"id"`
+	ChallengeID uuid.UUID `json:"challenge_id"`
+	Content     string    `json:"content"`
+	SortOrder   int       `json:"sort_order"`
+}
+
+type ChallengeRubricItem struct {
+	ID            uuid.UUID `json:"id"`
+	ChallengeID   uuid.UUID `json:"challenge_id"`
+	Criterion     string    `json:"criterion"`
+	WeightPercent int       `json:"weight_percent"`
+	Description   string    `json:"description"`
+	SortOrder     int       `json:"sort_order"`
+}
+
+type ChallengeSampleInputItem struct {
+	ID          uuid.UUID `json:"id"`
+	ChallengeID uuid.UUID `json:"challenge_id"`
+	Label       string    `json:"label"`
+	Example     string    `json:"example"`
+	SortOrder   int       `json:"sort_order"`
+}
+
+type ChallengeChecklistItem struct {
+	ID          uuid.UUID `json:"id"`
+	ChallengeID uuid.UUID `json:"challenge_id"`
+	RoundNumber int       `json:"round_number"`
+	Content     string    `json:"content"`
+	SortOrder   int       `json:"sort_order"`
+}
+
 type Challenge struct {
 	ID                   uuid.UUID       `json:"id"`
 	EventID              uuid.UUID       `json:"event_id"`
@@ -219,6 +251,9 @@ type Challenge struct {
 	ExpectedSocialImpact string          `json:"expected_social_impact"`
 	ImportantNotes       *string         `json:"important_notes,omitempty"`
 	Deliverables         json.RawMessage `json:"deliverables"`
+	JudgingRubric        json.RawMessage `json:"judging_rubric"`
+	SampleTestInputs     json.RawMessage `json:"sample_test_inputs"`
+	SubmissionGuide      json.RawMessage `json:"submission_guide"`
 	AccentColor          string          `json:"accent_color"`
 	SortOrder            int             `json:"sort_order"`
 	IsActive             bool            `json:"is_active"`
@@ -362,6 +397,7 @@ type Payment struct {
 	Amount            int             `json:"amount"`
 	Currency          string          `json:"currency"`
 	Provider          string          `json:"provider"`
+	ProviderEnv       string          `json:"provider_env,omitempty"`
 	PaymentStage      string          `json:"payment_stage"`
 	PaymentStatus     string          `json:"payment_status"`
 	ProviderReference string          `json:"provider_reference,omitempty"`

@@ -317,7 +317,9 @@ func (s *EventService) ListChallenges(ctx context.Context, eventID uuid.UUID) ([
 		SELECT c.id, c.event_id, c.category_id, COALESCE(cat.slug, ''), COALESCE(cat.name, c.sector),
 		       c.slug, c.code, c.sector, c.title, c.short_summary, c.problem_statement,
 		       c.what_to_build, c.expected_features, c.live_demo_scenario, c.expected_social_impact,
-		       c.important_notes, c.deliverables, c.accent_color, c.sort_order, c.is_active
+		       c.important_notes, c.deliverables, c.judging_rubric, c.sample_test_inputs, c.submission_guide,
+		       COALESCE(c.demo_scenario_title, ''), COALESCE(c.tech_rules, ''),
+		       c.accent_color, c.sort_order, c.is_active
 		FROM challenges c
 		LEFT JOIN challenge_categories cat ON cat.id = c.category_id
 		WHERE c.event_id = $1 AND c.is_active = TRUE
@@ -331,14 +333,18 @@ func (s *EventService) ListChallenges(ctx context.Context, eventID uuid.UUID) ([
 	var out []models.Challenge
 	for rows.Next() {
 		var c models.Challenge
+		var demoTitle, techRules string
 		if err := rows.Scan(
 			&c.ID, &c.EventID, &c.CategoryID, &c.CategorySlug, &c.CategoryName,
 			&c.Slug, &c.Code, &c.Sector, &c.Title, &c.ShortSummary, &c.ProblemStatement,
 			&c.WhatToBuild, &c.ExpectedFeatures, &c.LiveDemoScenario, &c.ExpectedSocialImpact,
-			&c.ImportantNotes, &c.Deliverables, &c.AccentColor, &c.SortOrder, &c.IsActive,
+			&c.ImportantNotes, &c.Deliverables, &c.JudgingRubric, &c.SampleTestInputs, &c.SubmissionGuide,
+			&demoTitle, &techRules,
+			&c.AccentColor, &c.SortOrder, &c.IsActive,
 		); err != nil {
 			return nil, err
 		}
+		s.hydrateChallenge(ctx, &c, demoTitle, techRules)
 		out = append(out, c)
 	}
 	if s.cache != nil {
@@ -351,16 +357,24 @@ func (s *EventService) ListChallenges(ctx context.Context, eventID uuid.UUID) ([
 
 func (s *EventService) GetChallengeBySlug(ctx context.Context, slug string) (*models.Challenge, error) {
 	var c models.Challenge
+	var demoTitle, techRules string
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, event_id, slug, code, sector, title, short_summary, problem_statement,
-		       what_to_build, expected_features, live_demo_scenario, expected_social_impact,
-		       important_notes, deliverables, accent_color, sort_order, is_active
-		FROM challenges
-		WHERE slug = $1 AND is_active = TRUE
+		SELECT c.id, c.event_id, c.category_id, COALESCE(cat.slug, ''), COALESCE(cat.name, c.sector),
+		       c.slug, c.code, c.sector, c.title, c.short_summary, c.problem_statement,
+		       c.what_to_build, c.expected_features, c.live_demo_scenario, c.expected_social_impact,
+		       c.important_notes, c.deliverables, c.judging_rubric, c.sample_test_inputs, c.submission_guide,
+		       COALESCE(c.demo_scenario_title, ''), COALESCE(c.tech_rules, ''),
+		       c.accent_color, c.sort_order, c.is_active
+		FROM challenges c
+		LEFT JOIN challenge_categories cat ON cat.id = c.category_id
+		WHERE c.slug = $1 AND c.is_active = TRUE
 	`, slug).Scan(
-		&c.ID, &c.EventID, &c.Slug, &c.Code, &c.Sector, &c.Title, &c.ShortSummary, &c.ProblemStatement,
+		&c.ID, &c.EventID, &c.CategoryID, &c.CategorySlug, &c.CategoryName,
+		&c.Slug, &c.Code, &c.Sector, &c.Title, &c.ShortSummary, &c.ProblemStatement,
 		&c.WhatToBuild, &c.ExpectedFeatures, &c.LiveDemoScenario, &c.ExpectedSocialImpact,
-		&c.ImportantNotes, &c.Deliverables, &c.AccentColor, &c.SortOrder, &c.IsActive,
+		&c.ImportantNotes, &c.Deliverables, &c.JudgingRubric, &c.SampleTestInputs, &c.SubmissionGuide,
+		&demoTitle, &techRules,
+		&c.AccentColor, &c.SortOrder, &c.IsActive,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -368,6 +382,7 @@ func (s *EventService) GetChallengeBySlug(ctx context.Context, slug string) (*mo
 		}
 		return nil, err
 	}
+	s.hydrateChallenge(ctx, &c, demoTitle, techRules)
 	return &c, nil
 }
 
@@ -960,6 +975,9 @@ type ChallengeUpsertInput struct {
 	ExpectedSocialImpact string          `json:"expected_social_impact"`
 	ImportantNotes       *string         `json:"important_notes"`
 	Deliverables         json.RawMessage `json:"deliverables"`
+	JudgingRubric        json.RawMessage `json:"judging_rubric"`
+	SampleTestInputs     json.RawMessage `json:"sample_test_inputs"`
+	SubmissionGuide      json.RawMessage `json:"submission_guide"`
 	AccentColor          string          `json:"accent_color"`
 	SortOrder            int             `json:"sort_order"`
 	IsActive             *bool           `json:"is_active"`
@@ -970,7 +988,9 @@ func (s *EventService) ListAllChallengesAdmin(ctx context.Context, eventID uuid.
 		SELECT c.id, c.event_id, c.category_id, COALESCE(cat.slug, ''), COALESCE(cat.name, c.sector),
 		       c.slug, c.code, c.sector, c.title, c.short_summary, c.problem_statement,
 		       c.what_to_build, c.expected_features, c.live_demo_scenario, c.expected_social_impact,
-		       c.important_notes, c.deliverables, c.accent_color, c.sort_order, c.is_active
+		       c.important_notes, c.deliverables, c.judging_rubric, c.sample_test_inputs, c.submission_guide,
+		       COALESCE(c.demo_scenario_title, ''), COALESCE(c.tech_rules, ''),
+		       c.accent_color, c.sort_order, c.is_active
 		FROM challenges c
 		LEFT JOIN challenge_categories cat ON cat.id = c.category_id
 		WHERE c.event_id = $1
@@ -984,14 +1004,18 @@ func (s *EventService) ListAllChallengesAdmin(ctx context.Context, eventID uuid.
 	var out []models.Challenge
 	for rows.Next() {
 		var c models.Challenge
+		var demoTitle, techRules string
 		if err := rows.Scan(
 			&c.ID, &c.EventID, &c.CategoryID, &c.CategorySlug, &c.CategoryName,
 			&c.Slug, &c.Code, &c.Sector, &c.Title, &c.ShortSummary, &c.ProblemStatement,
 			&c.WhatToBuild, &c.ExpectedFeatures, &c.LiveDemoScenario, &c.ExpectedSocialImpact,
-			&c.ImportantNotes, &c.Deliverables, &c.AccentColor, &c.SortOrder, &c.IsActive,
+			&c.ImportantNotes, &c.Deliverables, &c.JudgingRubric, &c.SampleTestInputs, &c.SubmissionGuide,
+			&demoTitle, &techRules,
+			&c.AccentColor, &c.SortOrder, &c.IsActive,
 		); err != nil {
 			return nil, err
 		}
+		s.hydrateChallenge(ctx, &c, demoTitle, techRules)
 		out = append(out, c)
 	}
 	return out, nil
@@ -1037,20 +1061,26 @@ func (s *EventService) CreateChallenge(ctx context.Context, eventID uuid.UUID, i
 		INSERT INTO challenges (
 			event_id, category_id, slug, code, sector, title, short_summary, problem_statement,
 			what_to_build, expected_features, live_demo_scenario, expected_social_impact,
-			important_notes, deliverables, accent_color, sort_order, is_active
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+			important_notes, deliverables, judging_rubric, sample_test_inputs, submission_guide,
+			accent_color, sort_order, is_active
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NULLIF($13, ''), $14, $15, $16, $17, $18, $19, $20)
 		RETURNING id, event_id, category_id, slug, code, sector, title, short_summary, problem_statement,
 		          what_to_build, expected_features, live_demo_scenario, expected_social_impact,
-		          important_notes, deliverables, accent_color, sort_order, is_active
+		          important_notes, deliverables, judging_rubric, sample_test_inputs, submission_guide,
+		          accent_color, sort_order, is_active
 	`, eventID, in.CategoryID, slug, strings.TrimSpace(in.Code), strings.ToUpper(strings.TrimSpace(in.Sector)),
 		strings.TrimSpace(in.Title), strings.TrimSpace(in.ShortSummary), strings.TrimSpace(in.ProblemStatement),
 		defaultJSONBytes(in.WhatToBuild, "[]"), defaultJSONBytes(in.ExpectedFeatures, "[]"),
 		defaultJSONBytes(in.LiveDemoScenario, "{}"), strings.TrimSpace(in.ExpectedSocialImpact),
-		in.ImportantNotes, defaultJSONBytes(in.Deliverables, "[]"), accent, sortOrder, isActive,
+		in.ImportantNotes, defaultJSONBytes(in.Deliverables, "[]"),
+		defaultJSONBytes(in.JudgingRubric, "[]"), defaultJSONBytes(in.SampleTestInputs, "[]"),
+		defaultJSONBytes(in.SubmissionGuide, "{}"),
+		accent, sortOrder, isActive,
 	).Scan(
 		&c.ID, &c.EventID, &c.CategoryID, &c.Slug, &c.Code, &c.Sector, &c.Title, &c.ShortSummary, &c.ProblemStatement,
 		&c.WhatToBuild, &c.ExpectedFeatures, &c.LiveDemoScenario, &c.ExpectedSocialImpact,
-		&c.ImportantNotes, &c.Deliverables, &c.AccentColor, &c.SortOrder, &c.IsActive,
+		&c.ImportantNotes, &c.Deliverables, &c.JudgingRubric, &c.SampleTestInputs, &c.SubmissionGuide,
+		&c.AccentColor, &c.SortOrder, &c.IsActive,
 	)
 	if err != nil {
 		return nil, err
@@ -1073,25 +1103,31 @@ func (s *EventService) UpdateChallengeFull(ctx context.Context, slug string, in 
 			expected_features = COALESCE($9, expected_features),
 			live_demo_scenario = COALESCE($10, live_demo_scenario),
 			expected_social_impact = COALESCE(NULLIF($11, ''), expected_social_impact),
-			important_notes = COALESCE($12, important_notes),
+			important_notes = CASE WHEN $12::text IS NULL THEN important_notes ELSE NULLIF($12::text, '') END,
 			deliverables = COALESCE($13, deliverables),
-			accent_color = COALESCE(NULLIF($14, ''), accent_color),
-			sort_order = CASE WHEN $15 > 0 THEN $15 ELSE sort_order END,
-			is_active = COALESCE($16, is_active),
+			judging_rubric = COALESCE($14, judging_rubric),
+			sample_test_inputs = COALESCE($15, sample_test_inputs),
+			submission_guide = COALESCE($16, submission_guide),
+			accent_color = COALESCE(NULLIF($17, ''), accent_color),
+			sort_order = CASE WHEN $18 > 0 THEN $18 ELSE sort_order END,
+			is_active = COALESCE($19, is_active),
 			updated_at = NOW()
 		WHERE slug = $1
 		RETURNING id, event_id, category_id, slug, code, sector, title, short_summary, problem_statement,
 		          what_to_build, expected_features, live_demo_scenario, expected_social_impact,
-		          important_notes, deliverables, accent_color, sort_order, is_active
+		          important_notes, deliverables, judging_rubric, sample_test_inputs, submission_guide,
+		          accent_color, sort_order, is_active
 	`, slug, in.CategoryID, strings.TrimSpace(in.Code), strings.ToUpper(strings.TrimSpace(in.Sector)),
 		strings.TrimSpace(in.Title), strings.TrimSpace(in.ShortSummary), strings.TrimSpace(in.ProblemStatement),
 		nullIfEmptyJSON(in.WhatToBuild), nullIfEmptyJSON(in.ExpectedFeatures), nullIfEmptyJSON(in.LiveDemoScenario),
 		strings.TrimSpace(in.ExpectedSocialImpact), in.ImportantNotes, nullIfEmptyJSON(in.Deliverables),
+		nullIfEmptyJSON(in.JudgingRubric), nullIfEmptyJSON(in.SampleTestInputs), nullIfEmptyJSON(in.SubmissionGuide),
 		strings.TrimSpace(in.AccentColor), in.SortOrder, in.IsActive,
 	).Scan(
 		&c.ID, &c.EventID, &c.CategoryID, &c.Slug, &c.Code, &c.Sector, &c.Title, &c.ShortSummary, &c.ProblemStatement,
 		&c.WhatToBuild, &c.ExpectedFeatures, &c.LiveDemoScenario, &c.ExpectedSocialImpact,
-		&c.ImportantNotes, &c.Deliverables, &c.AccentColor, &c.SortOrder, &c.IsActive,
+		&c.ImportantNotes, &c.Deliverables, &c.JudgingRubric, &c.SampleTestInputs, &c.SubmissionGuide,
+		&c.AccentColor, &c.SortOrder, &c.IsActive,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -1099,6 +1135,7 @@ func (s *EventService) UpdateChallengeFull(ctx context.Context, slug string, in 
 		}
 		return nil, err
 	}
+	s.invalidateEventCache(ctx, c.EventID)
 	return &c, nil
 }
 
@@ -1120,23 +1157,26 @@ func (s *EventService) DeleteChallenge(ctx context.Context, slug string) (bool, 
 	if err != nil {
 		return false, err
 	}
+	var eventID uuid.UUID
 	if count > 0 {
-		tag, err := s.pool.Exec(ctx, `UPDATE challenges SET is_active = FALSE, updated_at = NOW() WHERE slug = $1`, slug)
+		err := s.pool.QueryRow(ctx, `UPDATE challenges SET is_active = FALSE, updated_at = NOW() WHERE slug = $1 RETURNING event_id`, slug).Scan(&eventID)
 		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return false, ErrChallengeNotFound
+			}
 			return false, err
 		}
-		if tag.RowsAffected() == 0 {
-			return false, ErrChallengeNotFound
-		}
+		s.invalidateEventCache(ctx, eventID)
 		return false, nil
 	}
-	tag, err := s.pool.Exec(ctx, `DELETE FROM challenges WHERE slug = $1`, slug)
+	err = s.pool.QueryRow(ctx, `DELETE FROM challenges WHERE slug = $1 RETURNING event_id`, slug).Scan(&eventID)
 	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, ErrChallengeNotFound
+		}
 		return false, err
 	}
-	if tag.RowsAffected() == 0 {
-		return false, ErrChallengeNotFound
-	}
+	s.invalidateEventCache(ctx, eventID)
 	return true, nil
 }
 

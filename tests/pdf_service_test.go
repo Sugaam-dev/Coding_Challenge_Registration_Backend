@@ -34,8 +34,8 @@ func TestGenerateRegistrationPDFBrandingTaxAndRoster(t *testing.T) {
 
 	ev := &models.Event{
 		ID:           uuid.New(),
-		Slug:         "code-for-society-2026",
-		Name:         "PMRG Code for Society 2026",
+		Slug:         "all-india-innovation-code-challenge-2026",
+		Name:         "All-India Innovation Code Challenge",
 		Organiser:    "PMRG Solution LLP",
 		ContactEmail: &contactEmail,
 		ContactPhone: &contactPhone,

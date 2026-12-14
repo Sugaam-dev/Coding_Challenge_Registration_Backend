@@ -48,6 +48,7 @@ func TestDummyPaymentProviderOutcomesAndProdGuard(t *testing.T) {
 
 	prodCfg := &config.Config{
 		AppEnv:                "production",
+		PaymentProvider:       "cashfree",
 		EnableDummyPaymentSim: false,
 	}
 	prodProv := payments.NewDummyProvider(prodCfg)
@@ -55,7 +56,92 @@ func TestDummyPaymentProviderOutcomesAndProdGuard(t *testing.T) {
 		OrderID:         "ORD-PROD-1",
 		SimulateOutcome: "success",
 	}); err == nil {
-		t.Fatal("expected dummy payment verification to fail in production")
+		t.Fatal("expected dummy payment verification to fail in production with cashfree provider")
+	}
+
+	prodTestCfg := &config.Config{
+		AppEnv:                "production",
+		PaymentProvider:       "dummy",
+		EnableDummyPaymentSim: true,
+	}
+	prodTestProv := payments.NewDummyProvider(prodTestCfg)
+	res, err := prodTestProv.VerifyPayment(context.Background(), payments.VerificationRequest{
+		OrderID:         "ORD-PROD-TEST-1",
+		SimulateOutcome: "success",
+	})
+	if err != nil || res.Status != "SUCCESS" {
+		t.Fatalf("expected explicit dummy mode in production to succeed, got res=%+v err=%v", res, err)
+	}
+}
+
+func TestConfigLoadProductionAllowsExplicitDummyAndGuardsCashfree(t *testing.T) {
+	baseEnv := map[string]string{
+		"APP_ENV":                         "production",
+		"PORT":                            "8080",
+		"LOG_LEVEL":                       "info",
+		"DATABASE_URL":                    "postgres://user:pass@db.example.com:5432/app?sslmode=require",
+		"DB_MAX_OPEN_CONNS":               "25",
+		"DB_MAX_IDLE_CONNS":               "10",
+		"DB_CONN_MAX_LIFETIME_MINUTES":    "15",
+		"REDIS_URL":                       "redis://:secret@redis.example.com:6379/0",
+		"JWT_ACCESS_SECRET":               "prod-jwt-secret-key-at-least-32-chars-long",
+		"JWT_ACCESS_TTL_MINUTES":          "15",
+		"REFRESH_TOKEN_TTL_HOURS":         "168",
+		"CSRF_SECRET":                     "prod-csrf-secret-key-at-least-32-chars-long",
+		"COOKIE_SECURE":                   "true",
+		"COOKIE_SAMESITE":                 "lax",
+		"FRONTEND_URL":                    "https://challenge.pmrgsolution.com",
+		"BACKEND_PUBLIC_URL":              "https://api.challenge.pmrgsolution.com",
+		"ALLOWED_ORIGINS":                 "https://challenge.pmrgsolution.com",
+		"EMAIL_PROVIDER":                  "smtp",
+		"SMTP_HOST":                       "smtp.example.com",
+		"SMTP_PORT":                       "587",
+		"SMTP_USERNAME":                   "mailer@pmrgsolution.com",
+		"SMTP_PASSWORD":                   "strong-smtp-password",
+		"SMTP_FROM_EMAIL":                 "mailer@pmrgsolution.com",
+		"BOOTSTRAP_ADMIN_EMAIL":           "admin@pmrgsolution.com",
+		"BOOTSTRAP_ADMIN_PASSWORD":        "SuperStrongAdmin#2026",
+		"DRAFT_EXPIRY_HOURS":              "72",
+		"OTP_TTL_MINUTES":                 "10",
+		"OTP_MAX_ATTEMPTS":                "5",
+		"OTP_RESEND_COOLDOWN_SECONDS":     "60",
+		"PAYMENT_PROVIDER":                "dummy",
+		"ENABLE_DUMMY_PAYMENT_SIMULATION": "true",
+		"CASHFREE_ENV":                    "",
+		"CASHFREE_APP_ID":                 "",
+		"CASHFREE_SECRET_KEY":             "",
+		"CASHFREE_WEBHOOK_SECRET":         "",
+	}
+	for k, v := range baseEnv {
+		t.Setenv(k, v)
+	}
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("expected production config with explicit dummy provider to load, got err=%v", err)
+	}
+	if cfg.PaymentProvider != "dummy" || !cfg.EnableDummyPaymentSim {
+		t.Fatalf("unexpected dummy payment config: %+v", cfg)
+	}
+
+	// Switching to cashfree without credentials must fail cleanly.
+	t.Setenv("PAYMENT_PROVIDER", "cashfree")
+	t.Setenv("ENABLE_DUMMY_PAYMENT_SIMULATION", "false")
+	if _, err := config.Load(); err == nil {
+		t.Fatal("expected production config with cashfree and empty keys to fail")
+	}
+
+	// Setting Cashfree credentials without touching code succeeds.
+	t.Setenv("CASHFREE_ENV", "production")
+	t.Setenv("CASHFREE_APP_ID", "cf_live_app_id")
+	t.Setenv("CASHFREE_SECRET_KEY", "cf_live_secret_key")
+	t.Setenv("CASHFREE_WEBHOOK_SECRET", "cf_live_webhook_secret")
+	cfgCF, err := config.Load()
+	if err != nil {
+		t.Fatalf("expected production config with cashfree keys to load, got err=%v", err)
+	}
+	if cfgCF.PaymentProvider != "cashfree" || cfgCF.EnableDummyPaymentSim {
+		t.Fatalf("unexpected cashfree config: %+v", cfgCF)
 	}
 }
 

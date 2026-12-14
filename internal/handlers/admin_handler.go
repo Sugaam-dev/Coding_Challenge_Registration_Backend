@@ -61,6 +61,37 @@ func (h *AdminHandler) GetOverview(w http.ResponseWriter, r *http.Request) {
 	httputil.JSON(w, http.StatusOK, map[string]interface{}{"overview": stats})
 }
 
+func (h *AdminHandler) GetOverviewDetails(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	metric := strings.ToLower(strings.TrimSpace(q.Get("metric")))
+	if metric == "verified-revenue" || metric == "payment-health" {
+		claims, ok := middleware.GetClaims(r.Context())
+		if !ok || (claims.Role != string(models.RoleSuperAdmin) && claims.Role != string(models.RoleFinanceManager)) {
+			httputil.Error(w, http.StatusForbidden, "FORBIDDEN", "Only Super Admin or Finance Manager can view detailed payment transactions.")
+			return
+		}
+	}
+	page, _ := strconv.Atoi(q.Get("page"))
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	res, err := h.analyticsSvc.GetOverviewDetails(r.Context(), services.OverviewDetailFilter{
+		Metric:    metric,
+		Subfilter: q.Get("subfilter"),
+		Sector:    q.Get("sector"),
+		Search:    q.Get("q"),
+		Page:      page,
+		Limit:     limit,
+	})
+	if err != nil {
+		if errors.Is(err, services.ErrInvalidOverviewMetric) {
+			httputil.Error(w, http.StatusBadRequest, "INVALID_METRIC", "Unsupported overview metric requested.")
+			return
+		}
+		httputil.Error(w, http.StatusInternalServerError, "ANALYTICS_DETAIL_ERROR", "Failed to load metric breakdown.")
+		return
+	}
+	httputil.JSON(w, http.StatusOK, res)
+}
+
 func (h *AdminHandler) ListRegistrations(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	page, _ := strconv.Atoi(q.Get("page"))
