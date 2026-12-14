@@ -132,6 +132,11 @@ func (h *AdminHandler) GetRegistrationDetail(w http.ResponseWriter, r *http.Requ
 		httputil.Error(w, http.StatusNotFound, "NOT_FOUND", "Registration not found.")
 		return
 	}
+	if h.subSvc != nil {
+		if subs, subErr := h.subSvc.ListByRegistration(r.Context(), regID); subErr == nil {
+			reg.Submissions = subs
+		}
+	}
 	httputil.JSON(w, http.StatusOK, map[string]interface{}{"registration": reg})
 }
 
@@ -847,14 +852,26 @@ func (h *AdminHandler) DeleteChallenge(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *AdminHandler) ListInquiries(w http.ResponseWriter, r *http.Request) {
-	status := r.URL.Query().Get("status")
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	list, err := h.eventSvc.ListContactInquiries(r.Context(), status, limit)
+	q := r.URL.Query()
+	status := q.Get("status")
+	page, _ := strconv.Atoi(q.Get("page"))
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	if page < 1 {
+		page = 1
+	}
+	if limit < 1 || limit > 100 {
+		limit = 25
+	}
+	list, total, err := h.eventSvc.ListContactInquiries(r.Context(), status, page, limit)
 	if err != nil {
 		httputil.Error(w, http.StatusInternalServerError, "INQUIRIES_ERROR", "Failed to fetch contact inquiries.")
 		return
 	}
-	httputil.JSON(w, http.StatusOK, map[string]interface{}{"inquiries": list})
+	httputil.JSONWithMeta(w, http.StatusOK, map[string]interface{}{"inquiries": list}, map[string]int{
+		"page":  page,
+		"limit": limit,
+		"total": total,
+	})
 }
 
 type updateInquiryReq struct {
@@ -891,23 +908,47 @@ func (h *AdminHandler) UpdateInquiry(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *AdminHandler) ListNotifications(w http.ResponseWriter, r *http.Request) {
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	list, err := h.eventSvc.ListNotificationsAdmin(r.Context(), limit)
+	q := r.URL.Query()
+	page, _ := strconv.Atoi(q.Get("page"))
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	if page < 1 {
+		page = 1
+	}
+	if limit < 1 || limit > 100 {
+		limit = 25
+	}
+	list, total, err := h.eventSvc.ListNotificationsAdmin(r.Context(), page, limit)
 	if err != nil {
 		httputil.Error(w, http.StatusInternalServerError, "NOTIFICATIONS_ERROR", "Failed to fetch notifications.")
 		return
 	}
-	httputil.JSON(w, http.StatusOK, map[string]interface{}{"notifications": list})
+	httputil.JSONWithMeta(w, http.StatusOK, map[string]interface{}{"notifications": list}, map[string]int{
+		"page":  page,
+		"limit": limit,
+		"total": total,
+	})
 }
 
 func (h *AdminHandler) ListAuditLogs(w http.ResponseWriter, r *http.Request) {
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	logs, err := h.adminSvc.ListAuditLogs(r.Context(), limit)
+	q := r.URL.Query()
+	page, _ := strconv.Atoi(q.Get("page"))
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	if page < 1 {
+		page = 1
+	}
+	if limit < 1 || limit > 100 {
+		limit = 25
+	}
+	logs, total, err := h.adminSvc.ListAuditLogs(r.Context(), page, limit)
 	if err != nil {
 		httputil.Error(w, http.StatusInternalServerError, "AUDIT_ERROR", "Failed to fetch audit logs.")
 		return
 	}
-	httputil.JSON(w, http.StatusOK, map[string]interface{}{"audit_logs": logs})
+	httputil.JSONWithMeta(w, http.StatusOK, map[string]interface{}{"audit_logs": logs}, map[string]int{
+		"page":  page,
+		"limit": limit,
+		"total": total,
+	})
 }
 
 type broadcastNotificationReq struct {

@@ -1188,30 +1188,43 @@ func (s *EventService) SaveContactInquiry(ctx context.Context, name, email, subj
 	return err
 }
 
-func (s *EventService) ListContactInquiries(ctx context.Context, status string, limit int) ([]models.ContactInquiry, error) {
-	if limit < 1 || limit > 200 {
-		limit = 50
+func (s *EventService) ListContactInquiries(ctx context.Context, status string, page, limit int) ([]models.ContactInquiry, int, error) {
+	if page < 1 {
+		page = 1
 	}
+	if limit < 1 || limit > 100 {
+		limit = 25
+	}
+	offset := (page - 1) * limit
+	trimmedStatus := strings.ToUpper(strings.TrimSpace(status))
+
+	var total int
 	var rows pgx.Rows
 	var err error
-	if strings.TrimSpace(status) != "" {
+	if trimmedStatus != "" {
+		if err = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM contact_inquiries WHERE status = $1`, trimmedStatus).Scan(&total); err != nil {
+			return nil, 0, err
+		}
 		rows, err = s.pool.Query(ctx, `
 			SELECT id, name, email, subject, message, status, COALESCE(admin_notes, ''), created_at, updated_at
 			FROM contact_inquiries
 			WHERE status = $1
 			ORDER BY created_at DESC
-			LIMIT $2
-		`, strings.ToUpper(strings.TrimSpace(status)), limit)
+			LIMIT $2 OFFSET $3
+		`, trimmedStatus, limit, offset)
 	} else {
+		if err = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM contact_inquiries`).Scan(&total); err != nil {
+			return nil, 0, err
+		}
 		rows, err = s.pool.Query(ctx, `
 			SELECT id, name, email, subject, message, status, COALESCE(admin_notes, ''), created_at, updated_at
 			FROM contact_inquiries
 			ORDER BY created_at DESC
-			LIMIT $1
-		`, limit)
+			LIMIT $1 OFFSET $2
+		`, limit, offset)
 	}
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
 
@@ -1219,11 +1232,11 @@ func (s *EventService) ListContactInquiries(ctx context.Context, status string, 
 	for rows.Next() {
 		var item models.ContactInquiry
 		if err := rows.Scan(&item.ID, &item.Name, &item.Email, &item.Subject, &item.Message, &item.Status, &item.AdminNotes, &item.CreatedAt, &item.UpdatedAt); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		out = append(out, item)
 	}
-	return out, nil
+	return out, total, nil
 }
 
 func (s *EventService) UpdateContactInquiryStatus(ctx context.Context, id uuid.UUID, status, adminNotes string) (*models.ContactInquiry, error) {
@@ -1251,18 +1264,27 @@ func (s *EventService) UpdateContactInquiryStatus(ctx context.Context, id uuid.U
 	return &item, nil
 }
 
-func (s *EventService) ListNotificationsAdmin(ctx context.Context, limit int) ([]models.NotificationRecord, error) {
-	if limit < 1 || limit > 200 {
-		limit = 50
+func (s *EventService) ListNotificationsAdmin(ctx context.Context, page, limit int) ([]models.NotificationRecord, int, error) {
+	if page < 1 {
+		page = 1
+	}
+	if limit < 1 || limit > 100 {
+		limit = 25
+	}
+	offset := (page - 1) * limit
+
+	var total int
+	if err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM notifications`).Scan(&total); err != nil {
+		return nil, 0, err
 	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, recipient_email, COALESCE(recipient_name, ''), template_key, subject, provider, delivery_status, COALESCE(error_message, ''), created_at, sent_at
 		FROM notifications
 		ORDER BY created_at DESC
-		LIMIT $1
-	`, limit)
+		LIMIT $1 OFFSET $2
+	`, limit, offset)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
 
@@ -1270,11 +1292,11 @@ func (s *EventService) ListNotificationsAdmin(ctx context.Context, limit int) ([
 	for rows.Next() {
 		var n models.NotificationRecord
 		if err := rows.Scan(&n.ID, &n.RecipientEmail, &n.RecipientName, &n.TemplateKey, &n.Subject, &n.Provider, &n.DeliveryStatus, &n.ErrorMessage, &n.CreatedAt, &n.SentAt); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		out = append(out, n)
 	}
-	return out, nil
+	return out, total, nil
 }
 
 type CustomInstitution struct {

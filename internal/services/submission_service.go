@@ -133,13 +133,39 @@ func (s *SubmissionService) UpsertParticipantSubmission(ctx context.Context, reg
 		if regStatus != "CONFIRMED" && initPaid < initFee {
 			return nil, ErrSubmissionLocked
 		}
+		if selStatus != "" && selStatus != "NONE" {
+			return nil, fmt.Errorf("%w: Round 1 submission is locked after Round 1 evaluation", ErrSubmissionLocked)
+		}
+		var hasR2 bool
+		if err := s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM submissions WHERE registration_id = $1 AND round_number = 2)`, regID).Scan(&hasR2); err == nil && hasR2 {
+			return nil, fmt.Errorf("%w: Round 1 submission is locked after Round 2 begins", ErrSubmissionLocked)
+		}
 	} else {
-		if selStatus != "SHORTLISTED" && selStatus != "FINALIST" && selStatus != "WINNER" {
+		if selStatus == "FINALIST" || selStatus == "WINNER" || selStatus == "NOT_SELECTED" || selStatus == "WAITLISTED" {
+			return nil, fmt.Errorf("%w: Round 2 submission is locked after evaluation", ErrSubmissionLocked)
+		}
+		if selStatus != "SHORTLISTED" {
 			return nil, errors.New("Round 2 unlocks only after Round 1 shortlisting")
 		}
 		if selFee > 0 && selPaid < selFee {
 			return nil, errors.New("please complete the remaining selection fee payment to unlock Round 2")
 		}
+	}
+
+	var existingStatus string
+	var existingReviewedAt *time.Time
+	var existingScore *int
+	exErr := s.pool.QueryRow(ctx, `
+		SELECT review_status, reviewed_at, score
+		FROM submissions
+		WHERE registration_id = $1 AND round_number = $2
+	`, regID, in.RoundNumber).Scan(&existingStatus, &existingReviewedAt, &existingScore)
+	if exErr == nil {
+		if !strings.EqualFold(strings.TrimSpace(existingStatus), "SUBMITTED") || existingReviewedAt != nil || existingScore != nil {
+			return nil, fmt.Errorf("%w: Round %d submission is locked because it is already under review or evaluated by judges", ErrSubmissionLocked, in.RoundNumber)
+		}
+	} else if !errors.Is(exErr, pgx.ErrNoRows) {
+		return nil, exErr
 	}
 
 	var sub models.Submission

@@ -355,6 +355,7 @@ type Registration struct {
 	Team               *Team         `json:"team,omitempty"`
 	Participants       []Participant `json:"participants,omitempty"`
 	Payments           []Payment     `json:"payments,omitempty"`
+	Submissions        []Submission  `json:"submissions,omitempty"`
 }
 
 type RegistrationDraft struct {

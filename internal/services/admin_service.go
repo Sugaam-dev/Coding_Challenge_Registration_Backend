@@ -448,6 +448,42 @@ func (s *AdminService) ExportRegistrationsCSV(ctx context.Context, f Registratio
 		}
 	}
 
+	type csvSub struct {
+		status      string
+		score       *int
+		pitchURL    string
+		repoURL     string
+		demoURL     string
+		liveURL     string
+		submittedAt time.Time
+	}
+	r1Subs := make(map[uuid.UUID]csvSub)
+	r2Subs := make(map[uuid.UUID]csvSub)
+	if len(regIDs) > 0 {
+		sRows, sErr := s.pool.Query(ctx, `
+			SELECT registration_id, round_number, review_status, score,
+			       COALESCE(pitch_url, ''), COALESCE(repo_url, ''), COALESCE(demo_video_url, ''), COALESCE(live_url, ''),
+			       submitted_at
+			FROM submissions
+			WHERE registration_id = ANY($1::uuid[])
+		`, regIDs)
+		if sErr == nil {
+			defer sRows.Close()
+			for sRows.Next() {
+				var rid uuid.UUID
+				var rnd int
+				var cs csvSub
+				if sRows.Scan(&rid, &rnd, &cs.status, &cs.score, &cs.pitchURL, &cs.repoURL, &cs.demoURL, &cs.liveURL, &cs.submittedAt) == nil {
+					if rnd == 1 {
+						r1Subs[rid] = cs
+					} else if rnd == 2 {
+						r2Subs[rid] = cs
+					}
+				}
+			}
+		}
+	}
+
 	var buf bytes.Buffer
 	w := csv.NewWriter(&buf)
 	_ = w.Write([]string{
@@ -459,10 +495,12 @@ func (s *AdminService) ExportRegistrationsCSV(ctx context.Context, f Registratio
 		"Additional Team Members Details",
 		"Primary Languages", "Technical Skills", "Tech Stack", "GitHub URL", "LinkedIn URL", "Initial Solution Approach",
 		"Total Fee (INR)", "GST Rate (%)", "Initial Base Fee (INR)", "Initial GST (INR)", "Initial Fee (INR)", "Selection Fee (INR)",
-		"Intent Score", "Payment Readiness", "Fee Commitment Accepted", "Willing To Pay", "Willingness Note",
+		"Intent Score", "Payment Readiness", "Fee Commitment Accepted",
 		"Payment Unlocked", "Payment Due At (UTC)",
 		"Latest Order ID", "Latest Transaction ID", "Latest Payment Provider", "Latest Payment Amount (INR)",
 		"Registration Status", "Payment Status", "Selection Status", "Admin Decision Note",
+		"Round 1 Status", "Round 1 Score", "Round 1 Pitch URL", "Round 1 Submitted At (UTC)",
+		"Round 2 Status", "Round 2 Score", "Round 2 Repo URL", "Round 2 Demo Video URL", "Round 2 Live URL", "Round 2 Submitted At (UTC)",
 		"Consent Accurate", "Consent Rules", "Consent Terms", "Consent Privacy", "Consent Version", "Consent Accepted At (UTC)",
 		"Confirmed At (UTC)", "Created At (UTC)",
 	})
@@ -501,6 +539,21 @@ func (s *AdminService) ExportRegistrationsCSV(ctx context.Context, f Registratio
 		displayTeamName := it.teamName
 		if strings.EqualFold(it.registrationType, "solo") && (displayTeamName == "" || strings.EqualFold(displayTeamName, leader.fullName)) {
 			displayTeamName = "Individual (Solo)"
+		}
+
+		r1, hasR1 := r1Subs[it.id]
+		r2, hasR2 := r2Subs[it.id]
+		fmtScore := func(sc *int) string {
+			if sc == nil {
+				return ""
+			}
+			return fmt.Sprintf("%d", *sc)
+		}
+		fmtSubTime := func(ok bool, t time.Time) string {
+			if !ok || t.IsZero() {
+				return ""
+			}
+			return t.UTC().Format(time.RFC3339)
 		}
 
 		_ = w.Write([]string{
@@ -544,8 +597,6 @@ func (s *AdminService) ExportRegistrationsCSV(ctx context.Context, f Registratio
 			fmt.Sprintf("%d", it.intentScore),
 			sanitizeCSVCell(it.paymentReadiness),
 			fmt.Sprintf("%v", it.feeCommitmentAccepted),
-			sanitizeCSVCell(it.willingToPay),
-			sanitizeCSVCell(it.willingnessNote),
 			fmt.Sprintf("%v", it.paymentUnlocked),
 			sanitizeCSVCell(fmtTime(it.paymentDueAt)),
 			sanitizeCSVCell(it.latestOrderID),
@@ -556,6 +607,16 @@ func (s *AdminService) ExportRegistrationsCSV(ctx context.Context, f Registratio
 			sanitizeCSVCell(it.paymentStatus),
 			sanitizeCSVCell(it.selectionStatus),
 			sanitizeCSVCell(it.adminDecisionNote),
+			sanitizeCSVCell(r1.status),
+			fmtScore(r1.score),
+			sanitizeCSVCell(r1.pitchURL),
+			fmtSubTime(hasR1, r1.submittedAt),
+			sanitizeCSVCell(r2.status),
+			fmtScore(r2.score),
+			sanitizeCSVCell(r2.repoURL),
+			sanitizeCSVCell(r2.demoURL),
+			sanitizeCSVCell(r2.liveURL),
+			fmtSubTime(hasR2, r2.submittedAt),
 			fmt.Sprintf("%v", it.consentAccurate),
 			fmt.Sprintf("%v", it.consentRules),
 			fmt.Sprintf("%v", it.consentTerms),
@@ -677,19 +738,28 @@ func (s *AdminService) ListPayments(ctx context.Context, status, challengeSlug, 
 	return out, total, rows.Err()
 }
 
-func (s *AdminService) ListAuditLogs(ctx context.Context, limit int) ([]models.AuditLog, error) {
-	if limit < 1 || limit > 200 {
-		limit = 50
+func (s *AdminService) ListAuditLogs(ctx context.Context, page, limit int) ([]models.AuditLog, int, error) {
+	if page < 1 {
+		page = 1
+	}
+	if limit < 1 || limit > 100 {
+		limit = 25
+	}
+	offset := (page - 1) * limit
+
+	var total int
+	if err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM audit_logs`).Scan(&total); err != nil {
+		return nil, 0, err
 	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, actor_type, actor_id, COALESCE(actor_email, ''), action, resource_type,
 		       COALESCE(resource_id, ''), details, COALESCE(ip_address, ''), created_at
 		FROM audit_logs
 		ORDER BY created_at DESC
-		LIMIT $1
-	`, limit)
+		LIMIT $1 OFFSET $2
+	`, limit, offset)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
 
@@ -698,11 +768,11 @@ func (s *AdminService) ListAuditLogs(ctx context.Context, limit int) ([]models.A
 		var l models.AuditLog
 		if err := rows.Scan(&l.ID, &l.ActorType, &l.ActorID, &l.ActorEmail, &l.Action, &l.ResourceType,
 			&l.ResourceID, &l.Details, &l.IPAddress, &l.CreatedAt); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		logs = append(logs, l)
 	}
-	return logs, nil
+	return logs, total, nil
 }
 
 type PaymentAccessInput struct {
