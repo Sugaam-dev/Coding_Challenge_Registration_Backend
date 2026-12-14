@@ -47,6 +47,9 @@ const (
 	TplWinnerAnnouncement       TemplateKey = "winner_announcement"
 	TplAdminInquiryAlert        TemplateKey = "admin_inquiry_alert"
 	TplAdminFinanceAlert        TemplateKey = "admin_finance_alert"
+	TplAdminApplicationAlert    TemplateKey = "admin_application_alert"
+	TplAdminSubmissionAlert     TemplateKey = "admin_submission_alert"
+	TplAdminPaymentAlert        TemplateKey = "admin_payment_alert"
 )
 
 type SendResult struct {
@@ -84,7 +87,8 @@ func classifyTemplatePriority(key TemplateKey) int {
 		return 1 // Tier 1: Critical real-time (OTP / security / finance alerts)
 	case TplPaymentSuccessful, TplRegistrationConfirmed, TplPaymentUnlocked, TplPaymentFailed,
 		TplApplicationSubmitted, TplApplicationRejected, TplSubmissionReceived,
-		TplRoundResultNotSelected, TplWinnerAnnouncement, TplAdminInquiryAlert:
+		TplRoundResultNotSelected, TplWinnerAnnouncement, TplAdminInquiryAlert,
+		TplAdminApplicationAlert, TplAdminSubmissionAlert, TplAdminPaymentAlert:
 		return 2 // Tier 2: Transactional receipts & direct user status changes
 	default:
 		return 3 // Tier 3: Bulk invitations, reminders, and lifecycle outreach

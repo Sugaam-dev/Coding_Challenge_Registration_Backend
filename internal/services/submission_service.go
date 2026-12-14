@@ -183,6 +183,24 @@ func (s *SubmissionService) UpsertParticipantSubmission(ctx context.Context, reg
 			"registration_code": regCode,
 			"registration_type": regType,
 		})
+		var fallbackAdmins []string
+		if s.regSvc != nil && s.regSvc.cfg != nil && s.regSvc.cfg.BootstrapAdminEmail != "" {
+			fallbackAdmins = []string{s.regSvc.cfg.BootstrapAdminEmail}
+		}
+		s.notif.NotifyAdminsByRoles(
+			ctx,
+			[]string{string(models.RoleSuperAdmin), string(models.RoleEventManager)},
+			fallbackAdmins,
+			false,
+			notifications.TplAdminSubmissionAlert,
+			map[string]string{
+				"round_number":      fmt.Sprintf("%d", in.RoundNumber),
+				"title":             title,
+				"registration_code": regCode,
+				"leader_name":       name,
+				"leader_email":      leaderEmail,
+			},
+		)
 	}
 	return &sub, nil
 }

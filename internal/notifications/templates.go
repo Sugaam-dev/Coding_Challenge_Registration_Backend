@@ -400,6 +400,64 @@ func renderTemplate(key TemplateKey, name string, vars map[string]string, fronte
 		ctaLabel = "Inspect in Admin Console"
 		ctaURL = baseURL + "/admin"
 
+	case TplAdminApplicationAlert:
+		code := get("registration_code", "-")
+		chTitle := get("challenge_title", "Challenge")
+		regType := get("registration_type", "solo")
+		leaderName := get("leader_name", "Applicant")
+		leaderEmail := get("leader_email", "-")
+		subject = fmt.Sprintf("[Admin Review Needed] New Application %s (%s)", code, chTitle)
+		textBody = fmt.Sprintf("Hello %s,\n\nA new %s application (%s) for %s was submitted by %s (%s) and is waiting for review/payment unlock.\n\nReview in Admin Console: %s/admin", name, regType, code, chTitle, leaderName, leaderEmail, baseURL)
+		badge = "REVIEW REQUIRED"
+		badgeColor = "#F59E0B"
+		heading = "New Application Pending Review"
+		bodyHTML = fmt.Sprintf(`
+			<p style="margin:0 0 12px;color:#AAB4C8;font-size:14px;"><strong style="color:#FFFFFF;">Registration ID:</strong> <span style="color:#00D4FF;">%s</span></p>
+			<p style="margin:0 0 12px;color:#AAB4C8;font-size:14px;"><strong style="color:#FFFFFF;">Challenge:</strong> %s (%s)</p>
+			<p style="margin:0;color:#AAB4C8;font-size:14px;"><strong style="color:#FFFFFF;">Applicant:</strong> %s (%s)</p>`, esc(code), esc(chTitle), esc(regType), esc(leaderName), esc(leaderEmail))
+		ctaLabel = "Open Admin Review"
+		ctaURL = baseURL + "/admin"
+
+	case TplAdminSubmissionAlert:
+		code := get("registration_code", "-")
+		round := get("round_number", "1")
+		title := get("title", "Submission")
+		leaderName := get("leader_name", "Participant")
+		leaderEmail := get("leader_email", "-")
+		subject = fmt.Sprintf("[Admin Alert] Round %s Submission Received (%s)", round, code)
+		textBody = fmt.Sprintf("Hello %s,\n\nRound %s submission \"%s\" was submitted for %s by %s (%s).\n\nReview in Admin Console: %s/admin", name, round, title, code, leaderName, leaderEmail, baseURL)
+		badge = "SUBMISSION RECEIVED"
+		badgeColor = "#00D4FF"
+		heading = fmt.Sprintf("Round %s Submission Received", round)
+		bodyHTML = fmt.Sprintf(`
+			<p style="margin:0 0 12px;color:#AAB4C8;font-size:14px;"><strong style="color:#FFFFFF;">Registration ID:</strong> <span style="color:#00D4FF;">%s</span></p>
+			<p style="margin:0 0 12px;color:#AAB4C8;font-size:14px;"><strong style="color:#FFFFFF;">Title:</strong> %s</p>
+			<p style="margin:0;color:#AAB4C8;font-size:14px;"><strong style="color:#FFFFFF;">Submitted By:</strong> %s (%s)</p>`, esc(code), esc(title), esc(leaderName), esc(leaderEmail))
+		ctaLabel = "Review Submission"
+		ctaURL = baseURL + "/admin"
+
+	case TplAdminPaymentAlert:
+		ord := get("order_id", "-")
+		txID := get("transaction_id", "-")
+		amount := get("amount", "0")
+		stage := get("payment_stage", "Initial Entry Fee")
+		code := get("registration_code", "-")
+		chTitle := get("challenge_title", "Challenge")
+		leaderName := get("leader_name", "Participant")
+		leaderEmail := get("leader_email", "-")
+		subject = fmt.Sprintf("[Payment Confirmed] Rs. %s Received (%s)", amount, code)
+		textBody = fmt.Sprintf("Hello %s,\n\nPayment of Rs. %s (%s) was verified for %s (%s).\nOrder ID: %s\nTransaction Ref: %s\nPaid By: %s (%s)\n\nView in Admin Console: %s/admin", name, amount, stage, code, chTitle, ord, txID, leaderName, leaderEmail, baseURL)
+		badge = "PAYMENT CONFIRMED"
+		badgeColor = "#10B981"
+		heading = "Registration Payment Received"
+		bodyHTML = fmt.Sprintf(`
+			<p style="margin:0 0 10px;color:#AAB4C8;font-size:14px;"><strong style="color:#FFFFFF;">Amount Paid:</strong> <span style="color:#10B981;">&#8377;%s</span> (%s)</p>
+			<p style="margin:0 0 10px;color:#AAB4C8;font-size:14px;"><strong style="color:#FFFFFF;">Registration:</strong> %s &bull; %s</p>
+			<p style="margin:0 0 10px;color:#AAB4C8;font-size:14px;"><strong style="color:#FFFFFF;">Order / Ref:</strong> %s / %s</p>
+			<p style="margin:0;color:#AAB4C8;font-size:14px;"><strong style="color:#FFFFFF;">Paid By:</strong> %s (%s)</p>`, esc(amount), esc(stage), esc(code), esc(chTitle), esc(ord), esc(txID), esc(leaderName), esc(leaderEmail))
+		ctaLabel = "View in Admin Console"
+		ctaURL = baseURL + "/admin"
+
 	case TplApplicationWaitlisted:
 		code := get("registration_code", "-")
 		note := get("note", "")

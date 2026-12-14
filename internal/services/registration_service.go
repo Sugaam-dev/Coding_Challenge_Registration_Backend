@@ -1160,6 +1160,28 @@ func (s *RegistrationService) CreateOrUpdatePendingRegistration(ctx context.Cont
 				"initial_fee":       fmt.Sprintf("%d", initialFee),
 			})
 		}
+		var fallbackAdmins []string
+		if s.cfg != nil && s.cfg.BootstrapAdminEmail != "" {
+			fallbackAdmins = []string{s.cfg.BootstrapAdminEmail}
+		}
+		leaderName := "Applicant"
+		if len(in.Participants) > 0 && strings.TrimSpace(in.Participants[0].FullName) != "" {
+			leaderName = strings.TrimSpace(in.Participants[0].FullName)
+		}
+		s.notif.NotifyAdminsByRoles(
+			ctx,
+			[]string{string(models.RoleSuperAdmin), string(models.RoleEventManager)},
+			fallbackAdmins,
+			false,
+			notifications.TplAdminApplicationAlert,
+			map[string]string{
+				"registration_code": regCode,
+				"challenge_title":   ch.Title,
+				"registration_type": in.RegistrationType,
+				"leader_name":       leaderName,
+				"leader_email":      normLeaderEmail,
+			},
+		)
 	}
 
 	s.audit.Log(ctx, "user", &leaderUserID, normLeaderEmail, "registration_submitted", "registration", regID.String(), map[string]interface{}{

@@ -802,6 +802,27 @@ func (s *PaymentService) applyPaymentStatusWithCompletion(ctx context.Context, o
 					"payment_stage":     stageLabel,
 					"registration_type": reg.RegistrationType,
 				})
+				var fallbackAdmins []string
+				if s.cfg != nil && s.cfg.BootstrapAdminEmail != "" {
+					fallbackAdmins = []string{s.cfg.BootstrapAdminEmail}
+				}
+				s.notif.NotifyAdminsByRoles(
+					ctx,
+					[]string{string(models.RoleSuperAdmin), string(models.RoleFinanceManager)},
+					fallbackAdmins,
+					false,
+					notifications.TplAdminPaymentAlert,
+					map[string]string{
+						"amount":            fmt.Sprintf("%d", expectedAmount),
+						"order_id":          orderID,
+						"transaction_id":    txID,
+						"registration_code": reg.RegistrationCode,
+						"challenge_title":   reg.ChallengeTitle,
+						"payment_stage":     stageLabel,
+						"leader_name":       leaderName,
+						"leader_email":      reg.TeamLeaderEmail,
+					},
+				)
 				if payStage != "SELECTION" {
 					for _, member := range reg.Participants {
 						s.notif.SendTemplate(ctx, member.Email, member.FullName, notifications.TplRegistrationConfirmed, map[string]string{
