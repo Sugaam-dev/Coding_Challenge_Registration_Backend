@@ -830,12 +830,17 @@ func (s *PaymentService) applyPaymentStatusWithCompletion(ctx context.Context, o
 						"leader_email":      reg.TeamLeaderEmail,
 					},
 				)
+				// Team Leader already received TplPaymentSuccessful above; notify non-leader squad members on Stage 1 confirmation only.
 				if payStage != "SELECTION" {
 					for _, member := range reg.Participants {
+						if strings.EqualFold(strings.TrimSpace(member.Email), strings.TrimSpace(reg.TeamLeaderEmail)) {
+							continue
+						}
 						s.notif.SendTemplate(ctx, member.Email, member.FullName, notifications.TplRegistrationConfirmed, map[string]string{
 							"registration_code": reg.RegistrationCode,
 							"challenge_title":   reg.ChallengeTitle,
 							"registration_type": reg.RegistrationType,
+							"payment_stage":     stageLabel,
 							"amount":            fmt.Sprintf("%d", expectedAmount),
 						})
 					}
@@ -868,8 +873,24 @@ func (s *PaymentService) applyPaymentStatusWithCompletion(ctx context.Context, o
 	}, ip, ua)
 
 	realtime.Publish(ctx, s.cache, realtime.ChannelAdmin, "payments_updated", map[string]interface{}{"order_id": orderID})
+	seenRealtime := make(map[string]struct{})
 	if leaderEmail != "" {
-		realtime.Publish(ctx, s.cache, realtime.UserChannel(leaderEmail), "payment_updated", map[string]interface{}{"order_id": orderID})
+		norm := strings.ToLower(strings.TrimSpace(leaderEmail))
+		seenRealtime[norm] = struct{}{}
+		realtime.Publish(ctx, s.cache, realtime.UserChannel(norm), "payment_updated", map[string]interface{}{"order_id": orderID})
+	}
+	if reg != nil {
+		for _, m := range reg.Participants {
+			norm := strings.ToLower(strings.TrimSpace(m.Email))
+			if norm == "" {
+				continue
+			}
+			if _, ok := seenRealtime[norm]; ok {
+				continue
+			}
+			seenRealtime[norm] = struct{}{}
+			realtime.Publish(ctx, s.cache, realtime.UserChannel(norm), "payment_updated", map[string]interface{}{"order_id": orderID})
+		}
 	}
 
 	return pay, reg, nil

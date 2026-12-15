@@ -105,18 +105,26 @@ func renderTemplate(key TemplateKey, name string, vars map[string]string, fronte
 			regType = "TEAM OF 4"
 		}
 		amt := get("amount", "0")
-		subject = fmt.Sprintf("Registration Confirmed (%s) — All-India Innovation Code Challenge", regCode)
-		textBody = fmt.Sprintf("Hello %s,\n\nYour registration is confirmed!\n\nRegistration ID: %s\nChallenge: %s\nRegistration Type: %s\nAmount Paid: ₹%s\n\nDownload your confirmation PDF at %s/dashboard\n\n— PMRG Solutions",
-			name, regCode, chTitle, regType, amt, baseURL)
+		stageLabel := get("payment_stage", "")
+		stageLine := ""
+		stageTextLine := ""
+		if stageLabel != "" {
+			stageLine = fmt.Sprintf(` (%s)`, esc(stageLabel))
+			stageTextLine = fmt.Sprintf(" (%s)", stageLabel)
+		}
+		subject = fmt.Sprintf("Registration Confirmed%s (%s) — All-India Innovation Code Challenge", stageTextLine, regCode)
+		textBody = fmt.Sprintf("Hello %s,\n\nYour registration%s is confirmed!\n\nRegistration ID: %s\nChallenge: %s\nRegistration Type: %s\nAmount Paid: ₹%s\n\nSign in anytime at %s/dashboard using this email via Email OTP (no password needed if you are a team member) to view team status, submit rounds, and download your confirmation PDF.\n\n— PMRG Solutions",
+			name, stageTextLine, regCode, chTitle, regType, amt, baseURL)
 		badge = "REGISTRATION CONFIRMED"
 		badgeColor = "#10B981"
 		heading = "You're Officially Registered!"
 		bodyHTML = fmt.Sprintf(`
 			<p style="margin:0 0 16px;color:#AAB4C8;font-size:15px;line-height:1.6;">Hello <strong style="color:#FFFFFF;">%s</strong>,</p>
-			<p style="margin:0 0 18px;color:#AAB4C8;font-size:15px;line-height:1.6;">Your entry for the <strong style="color:#FFFFFF;">All-India Innovation Code Challenge</strong> is confirmed. Keep your Registration ID handy for all rounds.</p>
+			<p style="margin:0 0 18px;color:#AAB4C8;font-size:15px;line-height:1.6;">Your entry for the <strong style="color:#FFFFFF;">All-India Innovation Code Challenge</strong>%s is confirmed. Keep your Registration ID handy for all rounds.</p>
 			%s
-			<p style="margin:16px 0 0;color:#8E9BB5;font-size:13px;line-height:1.6;">Sign in to your Participant Dashboard to download your official confirmation PDF and track upcoming milestones.</p>`,
+			<p style="margin:16px 0 0;color:#8E9BB5;font-size:13px;line-height:1.6;">Sign in anytime to your Participant Dashboard using this email via <strong style="color:#FFFFFF;">Email OTP</strong> (no password needed for added team members) to download your confirmation PDF, view team status, and submit rounds.</p>`,
 			esc(name),
+			stageLine,
 			renderKVTable([][2]string{
 				{"Registration ID", esc(regCode)},
 				{"Selected Track", esc(chTitle)},
@@ -257,14 +265,14 @@ func renderTemplate(key TemplateKey, name string, vars map[string]string, fronte
 		ch := get("challenge", "Selected Track")
 		fee := get("initial_fee", "0")
 		subject = fmt.Sprintf("Application Received (%s) - All-India Innovation Code Challenge", code)
-		textBody = fmt.Sprintf("Hello %s,\n\nYour %s (%s) for %s has been submitted and is currently under organiser review. Once reviewed, payment confirmation (Rs.%s) will be unlocked in your Dashboard.\n\nTrack live status at %s/dashboard\n\n- PMRG Solutions", name, appLabel, code, ch, fee, baseURL)
+		textBody = fmt.Sprintf("Hello %s,\n\nYour %s (%s) for %s has been submitted and is currently under organiser review. Once reviewed, payment confirmation (Rs.%s) will be unlocked in your Dashboard.\n\nTeam members can sign in anytime at %s/dashboard using this email via Email OTP (no password needed) to view team details and live status.\n\n- PMRG Solutions", name, appLabel, code, ch, fee, baseURL)
 		badge = "APPLICATION RECEIVED"
 		badgeColor = "#00D4FF"
 		heading = "Application Submitted for Review"
 		bodyHTML = fmt.Sprintf(`
 			<p style="margin:0 0 16px;color:#AAB4C8;font-size:15px;line-height:1.6;">Hello <strong style="color:#FFFFFF;">%s</strong>,</p>
 			<p style="margin:0 0 16px;color:#AAB4C8;font-size:15px;line-height:1.6;">Your %s for <strong style="color:#FFFFFF;">%s</strong> (<strong style="color:#00D4FF;">%s</strong>) is submitted and under review.</p>
-			<p style="margin:0 0 12px;color:#AAB4C8;font-size:14px;">Please visit your Dashboard to confirm your fee readiness (&#8377;%s) and track organiser approval updates.</p>`, esc(name), esc(appLabel), esc(ch), esc(code), esc(fee))
+			<p style="margin:0 0 12px;color:#AAB4C8;font-size:14px;">Visit your Dashboard (Fee tier: &#8377;%s) to track approval updates. Added as a team member? You can sign in directly using this email via <strong style="color:#FFFFFF;">Email OTP</strong> (no password required).</p>`, esc(name), esc(appLabel), esc(ch), esc(code), esc(fee))
 		ctaLabel = "Track Application in Dashboard"
 		ctaURL = baseURL + "/dashboard"
 
@@ -318,13 +326,14 @@ func renderTemplate(key TemplateKey, name string, vars map[string]string, fronte
 		due := get("due_at", "the notified deadline")
 		note := get("note", "")
 		subject = fmt.Sprintf("Approved! Payment Pass Unlocked (%s) - All-India Innovation Code Challenge", code)
-		textBody = fmt.Sprintf("Hello %s,\n\nGreat news! Payment has been activated for %s. Please complete your registration fee of Rs.%s before %s in your Dashboard to confirm your seat and unlock Round 1. %s\n\nPay at %s/dashboard\n\n- PMRG Solutions", name, code, fee, due, note, baseURL)
+		textBody = fmt.Sprintf("Hello %s,\n\nGreat news! Payment has been activated for %s. The Team Leader (or solo participant) should complete Rs.%s before %s in the Dashboard to confirm the seat and unlock Round 1. %s\n\nView or pay at %s/dashboard (sign in via Email OTP with this email).\n\n- PMRG Solutions", name, code, fee, due, note, baseURL)
 		badge = "PAYMENT ACTIVATED"
 		badgeColor = "#10B981"
 		heading = "Your Payment Pass Is Now Active"
 		bodyHTML = fmt.Sprintf(`
 			<p style="margin:0 0 16px;color:#AAB4C8;font-size:15px;line-height:1.6;">Hello <strong style="color:#FFFFFF;">%s</strong>,</p>
-			<p style="margin:0 0 14px;color:#AAB4C8;font-size:15px;line-height:1.6;">Your application <strong style="color:#00D4FF;">%s</strong> has been approved for payment. Complete <strong style="color:#FFFFFF;">&#8377;%s</strong> before <strong style="color:#FFFFFF;">%s</strong> to confirm your seat and unlock Round 1.</p>
+			<p style="margin:0 0 14px;color:#AAB4C8;font-size:15px;line-height:1.6;">Your application <strong style="color:#00D4FF;">%s</strong> has been approved for payment. The Team Leader (or solo participant) must complete <strong style="color:#FFFFFF;">&#8377;%s</strong> before <strong style="color:#FFFFFF;">%s</strong> to confirm your seat and unlock Round 1.</p>
+			<p style="margin:0 0 12px;color:#8E9BB5;font-size:13px;">All participants can sign in at the Dashboard using <strong style="color:#FFFFFF;">Email OTP</strong> with this registered email.</p>
 			%s`, esc(name), esc(code), esc(fee), esc(due),
 			func() string {
 				if note == "" {

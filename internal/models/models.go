@@ -197,6 +197,9 @@ type NotificationRecord struct {
 	Provider       string     `json:"provider"`
 	DeliveryStatus string     `json:"delivery_status"`
 	ErrorMessage   string     `json:"error_message,omitempty"`
+	Attempts       int        `json:"attempts"`
+	MaxAttempts    int        `json:"max_attempts"`
+	NextAttemptAt  *time.Time `json:"next_attempt_at,omitempty"`
 	CreatedAt      time.Time  `json:"created_at"`
 	SentAt         *time.Time `json:"sent_at,omitempty"`
 }

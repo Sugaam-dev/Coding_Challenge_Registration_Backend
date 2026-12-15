@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"regexp"
 	"strings"
@@ -1271,7 +1272,14 @@ func (s *EventService) UpdateContactInquiryStatus(ctx context.Context, id uuid.U
 	return &item, nil
 }
 
-func (s *EventService) ListNotificationsAdmin(ctx context.Context, page, limit int) ([]models.NotificationRecord, int, error) {
+type NotificationStatusCounts struct {
+	Sent      int `json:"sent"`
+	Queued    int `json:"queued"`
+	Failed    int `json:"failed"`
+	LoggedDev int `json:"logged_dev"`
+}
+
+func (s *EventService) ListNotificationsAdmin(ctx context.Context, statusFilter, search string, page, limit int) ([]models.NotificationRecord, int, NotificationStatusCounts, error) {
 	if page < 1 {
 		page = 1
 	}
@@ -1280,30 +1288,69 @@ func (s *EventService) ListNotificationsAdmin(ctx context.Context, page, limit i
 	}
 	offset := (page - 1) * limit
 
-	var total int
-	if err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM notifications`).Scan(&total); err != nil {
-		return nil, 0, err
-	}
-	rows, err := s.pool.Query(ctx, `
-		SELECT id, recipient_email, COALESCE(recipient_name, ''), template_key, subject, provider, delivery_status, COALESCE(error_message, ''), created_at, sent_at
+	var counts NotificationStatusCounts
+	_ = s.pool.QueryRow(ctx, `
+		SELECT
+			COUNT(*) FILTER (WHERE delivery_status = 'SENT'),
+			COUNT(*) FILTER (WHERE delivery_status = 'QUEUED'),
+			COUNT(*) FILTER (WHERE delivery_status = 'FAILED'),
+			COUNT(*) FILTER (WHERE delivery_status = 'LOGGED_DEV')
 		FROM notifications
+	`).Scan(&counts.Sent, &counts.Queued, &counts.Failed, &counts.LoggedDev)
+
+	clauses := make([]string, 0, 2)
+	args := make([]interface{}, 0, 4)
+	argIdx := 1
+
+	normStatus := strings.ToUpper(strings.TrimSpace(statusFilter))
+	if normStatus == "SENT" || normStatus == "QUEUED" || normStatus == "FAILED" || normStatus == "LOGGED_DEV" {
+		clauses = append(clauses, fmt.Sprintf("delivery_status = $%d", argIdx))
+		args = append(args, normStatus)
+		argIdx++
+	}
+	trimmedSearch := strings.TrimSpace(search)
+	if trimmedSearch != "" {
+		like := "%" + trimmedSearch + "%"
+		clauses = append(clauses, fmt.Sprintf("(recipient_email ILIKE $%d OR subject ILIKE $%d OR template_key ILIKE $%d OR COALESCE(error_message, '') ILIKE $%d)", argIdx, argIdx, argIdx, argIdx))
+		args = append(args, like)
+		argIdx++
+	}
+
+	whereSQL := ""
+	if len(clauses) > 0 {
+		whereSQL = " WHERE " + strings.Join(clauses, " AND ")
+	}
+
+	var total int
+	if err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM notifications`+whereSQL, args...).Scan(&total); err != nil {
+		return nil, 0, counts, err
+	}
+
+	querySQL := fmt.Sprintf(`
+		SELECT id, recipient_email, COALESCE(recipient_name, ''), template_key, subject, provider, delivery_status,
+		       COALESCE(error_message, ''), COALESCE(attempts, 0), COALESCE(max_attempts, 5), next_attempt_at, created_at, sent_at
+		FROM notifications
+		%s
 		ORDER BY created_at DESC
-		LIMIT $1 OFFSET $2
-	`, limit, offset)
+		LIMIT $%d OFFSET $%d
+	`, whereSQL, argIdx, argIdx+1)
+	args = append(args, limit, offset)
+
+	rows, err := s.pool.Query(ctx, querySQL, args...)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, counts, err
 	}
 	defer rows.Close()
 
 	var out []models.NotificationRecord
 	for rows.Next() {
 		var n models.NotificationRecord
-		if err := rows.Scan(&n.ID, &n.RecipientEmail, &n.RecipientName, &n.TemplateKey, &n.Subject, &n.Provider, &n.DeliveryStatus, &n.ErrorMessage, &n.CreatedAt, &n.SentAt); err != nil {
-			return nil, 0, err
+		if err := rows.Scan(&n.ID, &n.RecipientEmail, &n.RecipientName, &n.TemplateKey, &n.Subject, &n.Provider, &n.DeliveryStatus, &n.ErrorMessage, &n.Attempts, &n.MaxAttempts, &n.NextAttemptAt, &n.CreatedAt, &n.SentAt); err != nil {
+			return nil, 0, counts, err
 		}
 		out = append(out, n)
 	}
-	return out, total, nil
+	return out, total, counts, nil
 }
 
 type CustomInstitution struct {

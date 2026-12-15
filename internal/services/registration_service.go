@@ -1590,9 +1590,16 @@ func (s *RegistrationService) RespondWillingness(ctx context.Context, regID uuid
 		"willing_to_pay": normWilling,
 		"note":           trimmedNote,
 	}, ip, ua)
+	reg, gErr := s.GetRegistrationByID(ctx, regID)
 	realtime.Publish(ctx, s.cache, realtime.ChannelAdmin, "registrations_updated", map[string]interface{}{"registration_id": regID.String()})
-	realtime.Publish(ctx, s.cache, realtime.UserChannel(callerEmail), "registration_updated", map[string]interface{}{"registration_id": regID.String()})
-	return s.GetRegistrationByID(ctx, regID)
+	if reg != nil {
+		for _, p := range reg.Participants {
+			realtime.Publish(ctx, s.cache, realtime.UserChannel(p.Email), "registration_updated", map[string]interface{}{"registration_id": regID.String()})
+		}
+	} else {
+		realtime.Publish(ctx, s.cache, realtime.UserChannel(callerEmail), "registration_updated", map[string]interface{}{"registration_id": regID.String()})
+	}
+	return reg, gErr
 }
 
 // ExpireOverduePaymentWindowsThrottled avoids running a write sweep on every 15s-30s dashboard poll.

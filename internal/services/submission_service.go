@@ -205,17 +205,65 @@ func (s *SubmissionService) UpsertParticipantSubmission(ctx context.Context, reg
 	if err != nil {
 		return nil, err
 	}
-	if s.notif != nil && leaderEmail != "" {
-		name := strings.TrimSpace(leaderName)
-		if name == "" {
-			name = "Participant"
+	type squadRecip struct {
+		email string
+		name  string
+	}
+	var squad []squadRecip
+	if pRows, pErr := s.pool.Query(ctx, `
+		SELECT email, full_name FROM participants WHERE registration_id = $1 ORDER BY is_team_leader DESC, created_at ASC
+	`, regID); pErr == nil {
+		defer pRows.Close()
+		for pRows.Next() {
+			var r squadRecip
+			if pRows.Scan(&r.email, &r.name) == nil && strings.TrimSpace(r.email) != "" {
+				squad = append(squad, r)
+			}
 		}
-		_ = s.notif.SendTemplate(ctx, leaderEmail, name, notifications.TplSubmissionReceived, map[string]string{
-			"round_number":      fmt.Sprintf("%d", in.RoundNumber),
-			"title":             title,
-			"registration_code": regCode,
-			"registration_type": regType,
-		})
+	}
+	if len(squad) == 0 && leaderEmail != "" {
+		squad = append(squad, squadRecip{email: leaderEmail, name: leaderName})
+	}
+	if s.notif != nil {
+		// Email only the actor who submitted (+ Team Leader if different) so repeated R1/R2 saves never spam all 4 teammates.
+		submitRecips := make([]squadRecip, 0, 2)
+		normCaller := strings.ToLower(strings.TrimSpace(callerEmail))
+		normLeader := strings.ToLower(strings.TrimSpace(leaderEmail))
+		findName := func(targetEmail, fallback string) string {
+			for _, rec := range squad {
+				if strings.EqualFold(strings.TrimSpace(rec.email), targetEmail) && strings.TrimSpace(rec.name) != "" {
+					return strings.TrimSpace(rec.name)
+				}
+			}
+			if strings.TrimSpace(fallback) != "" {
+				return strings.TrimSpace(fallback)
+			}
+			return "Participant"
+		}
+		if normCaller != "" {
+			submitRecips = append(submitRecips, squadRecip{
+				email: normCaller,
+				name:  findName(normCaller, leaderName),
+			})
+		}
+		if normLeader != "" && normLeader != normCaller {
+			submitRecips = append(submitRecips, squadRecip{
+				email: normLeader,
+				name:  findName(normLeader, leaderName),
+			})
+		}
+		for _, rec := range submitRecips {
+			_ = s.notif.SendTemplate(ctx, rec.email, rec.name, notifications.TplSubmissionReceived, map[string]string{
+				"round_number":      fmt.Sprintf("%d", in.RoundNumber),
+				"title":             title,
+				"registration_code": regCode,
+				"registration_type": regType,
+			})
+		}
+		adminPrimaryName := strings.TrimSpace(leaderName)
+		if adminPrimaryName == "" {
+			adminPrimaryName = "Participant"
+		}
 		var fallbackAdmins []string
 		if s.regSvc != nil && s.regSvc.cfg != nil && s.regSvc.cfg.BootstrapAdminEmail != "" {
 			fallbackAdmins = []string{s.regSvc.cfg.BootstrapAdminEmail}
@@ -230,14 +278,14 @@ func (s *SubmissionService) UpsertParticipantSubmission(ctx context.Context, reg
 				"round_number":      fmt.Sprintf("%d", in.RoundNumber),
 				"title":             title,
 				"registration_code": regCode,
-				"leader_name":       name,
+				"leader_name":       adminPrimaryName,
 				"leader_email":      leaderEmail,
 			},
 		)
 	}
 	realtime.Publish(ctx, s.cache, realtime.ChannelAdmin, "submissions_updated", map[string]interface{}{"registration_id": regID.String(), "round_number": in.RoundNumber})
-	if leaderEmail != "" {
-		realtime.Publish(ctx, s.cache, realtime.UserChannel(leaderEmail), "submission_updated", map[string]interface{}{"registration_id": regID.String(), "round_number": in.RoundNumber})
+	for _, rec := range squad {
+		realtime.Publish(ctx, s.cache, realtime.UserChannel(rec.email), "submission_updated", map[string]interface{}{"registration_id": regID.String(), "round_number": in.RoundNumber})
 	}
 	return &sub, nil
 }

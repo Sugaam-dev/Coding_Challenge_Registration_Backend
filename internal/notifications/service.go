@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"mime"
@@ -15,8 +16,11 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pmrg/code-for-society/backend/internal/config"
+	"github.com/pmrg/code-for-society/backend/internal/database"
+	"github.com/pmrg/code-for-society/backend/internal/realtime"
 )
 
 type TemplateKey string
@@ -73,12 +77,23 @@ type Service struct {
 	cfg            *config.Config
 	logger         *slog.Logger
 	azure          *azureMailer
+	cache          database.CacheStore
 	highPriorityCh chan emailJob
 	txPriorityCh   chan emailJob
 	bulkPriorityCh chan emailJob
 	stopCh         chan struct{}
 	wg             sync.WaitGroup
 	closeOnce      sync.Once
+}
+
+func (s *Service) SetCache(c database.CacheStore) {
+	s.cache = c
+}
+
+func (s *Service) publishUpdate(ctx context.Context) {
+	if s.cache != nil {
+		realtime.Publish(ctx, s.cache, realtime.ChannelAdmin, "notifications_updated", nil)
+	}
 }
 
 func classifyTemplatePriority(key TemplateKey) int {
@@ -334,6 +349,7 @@ func (s *Service) deliverJob(job emailJob, tier int) {
 				    END
 				WHERE id = $1
 			`, job.notificationID, msg)
+			s.publishUpdate(ctx)
 		}
 		return
 	}
@@ -348,7 +364,123 @@ func (s *Service) deliverJob(job emailJob, tier int) {
 			    sent_at = $2
 			WHERE id = $1
 		`, job.notificationID, now)
+		s.publishUpdate(ctx)
 	}
+}
+
+// RetryByID re-queues and dispatches an existing notification immediately (used by Admin Resend).
+func (s *Service) RetryByID(ctx context.Context, id uuid.UUID) (SendResult, error) {
+	if s.cfg == nil {
+		return SendResult{}, errors.New("notification service not configured")
+	}
+	provider := strings.ToLower(strings.TrimSpace(s.cfg.EmailProvider))
+	azureReady := provider == "azure" && s.azure != nil
+	smtpReady := provider == "smtp" && s.cfg.SMTPHost != "" && s.cfg.SMTPFromEmail != ""
+	if !azureReady && !smtpReady {
+		return SendResult{}, errors.New("no live email provider (azure or smtp) is configured; emails can only be logged locally")
+	}
+
+	var recipient, subject, textBody, htmlBody, tplKey string
+	err := s.pool.QueryRow(ctx, `
+		SELECT recipient_email, subject, body_text, COALESCE(body_html, ''), template_key
+		FROM notifications
+		WHERE id = $1
+	`, id).Scan(&recipient, &subject, &textBody, &htmlBody, &tplKey)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return SendResult{}, errors.New("notification record not found")
+		}
+		return SendResult{}, err
+	}
+
+	tier := classifyTemplatePriority(TemplateKey(tplKey))
+	if tier > 2 {
+		tier = 2
+	}
+	_, err = s.pool.Exec(ctx, `
+		UPDATE notifications
+		SET provider = $2,
+		    delivery_status = 'QUEUED',
+		    attempts = 0,
+		    max_attempts = 5,
+		    priority = $3,
+		    error_message = NULL,
+		    next_attempt_at = NOW(),
+		    sent_at = NULL
+		WHERE id = $1
+	`, id, provider, tier)
+	if err != nil {
+		return SendResult{}, err
+	}
+
+	s.enqueueJob(emailJob{
+		notificationID: id,
+		recipient:      recipient,
+		subject:        subject,
+		textBody:       textBody,
+		htmlBody:       htmlBody,
+		key:            TemplateKey(tplKey),
+		provider:       provider,
+		priority:       tier,
+	})
+	s.publishUpdate(ctx)
+	return SendResult{Provider: provider, DeliveryStatus: "QUEUED"}, nil
+}
+
+// RetryAllFailed re-queues up to 50 FAILED notifications so Admin can recover after rate limits or outages clear.
+func (s *Service) RetryAllFailed(ctx context.Context) (int, error) {
+	if s.cfg == nil {
+		return 0, errors.New("notification service not configured")
+	}
+	provider := strings.ToLower(strings.TrimSpace(s.cfg.EmailProvider))
+	azureReady := provider == "azure" && s.azure != nil
+	smtpReady := provider == "smtp" && s.cfg.SMTPHost != "" && s.cfg.SMTPFromEmail != ""
+	if !azureReady && !smtpReady {
+		return 0, errors.New("no live email provider (azure or smtp) is configured")
+	}
+
+	rows, err := s.pool.Query(ctx, `
+		WITH target AS (
+			SELECT id
+			FROM notifications
+			WHERE delivery_status = 'FAILED'
+			ORDER BY created_at DESC
+			LIMIT 50
+			FOR UPDATE SKIP LOCKED
+		)
+		UPDATE notifications n
+		SET provider = $1,
+		    delivery_status = 'QUEUED',
+		    attempts = 0,
+		    max_attempts = 5,
+		    error_message = NULL,
+		    next_attempt_at = NOW(),
+		    sent_at = NULL
+		FROM target
+		WHERE n.id = target.id
+		RETURNING n.id, n.recipient_email, n.subject, n.body_text, COALESCE(n.body_html, ''), n.template_key, n.priority
+	`, provider)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+
+	count := 0
+	for rows.Next() {
+		var job emailJob
+		var tplKey string
+		if rows.Scan(&job.notificationID, &job.recipient, &job.subject, &job.textBody, &job.htmlBody, &tplKey, &job.priority) != nil {
+			continue
+		}
+		job.key = TemplateKey(tplKey)
+		job.provider = provider
+		s.enqueueJob(job)
+		count++
+	}
+	if count > 0 {
+		s.publishUpdate(ctx)
+	}
+	return count, nil
 }
 
 func (s *Service) SendTemplate(ctx context.Context, recipientEmail, recipientName string, key TemplateKey, vars map[string]string) SendResult {

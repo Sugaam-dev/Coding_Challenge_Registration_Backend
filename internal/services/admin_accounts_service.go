@@ -217,6 +217,11 @@ func (s *AdminService) ListUsers(ctx context.Context, search string, page, limit
 				COUNT(*) FILTER (WHERE UPPER(r.payment_status) IN ('SUCCESS', 'PAID')) AS paid_count
 			FROM registrations r
 			WHERE r.team_leader_user_id = u.id
+			   OR EXISTS (
+				   SELECT 1 FROM participants p
+				   WHERE p.registration_id = r.id
+				     AND (p.user_id = u.id OR LOWER(p.email) = LOWER(u.email))
+			   )
 		) reg_stats ON TRUE
 		LEFT JOIN LATERAL (
 			SELECT COALESCE(SUM(p.amount), 0) AS total_paid
@@ -229,11 +234,21 @@ func (s *AdminService) ListUsers(ctx context.Context, search string, page, limit
 			FROM submissions s
 			JOIN registrations r ON r.id = s.registration_id
 			WHERE r.team_leader_user_id = u.id
+			   OR EXISTS (
+				   SELECT 1 FROM participants p
+				   WHERE p.registration_id = r.id
+				     AND (p.user_id = u.id OR LOWER(p.email) = LOWER(u.email))
+			   )
 		) sub_stats ON TRUE
 		LEFT JOIN LATERAL (
 			SELECT r.registration_code, r.registration_status, r.payment_status
 			FROM registrations r
 			WHERE r.team_leader_user_id = u.id
+			   OR EXISTS (
+				   SELECT 1 FROM participants p
+				   WHERE p.registration_id = r.id
+				     AND (p.user_id = u.id OR LOWER(p.email) = LOWER(u.email))
+			   )
 			ORDER BY r.created_at DESC
 			LIMIT 1
 		) latest_reg ON TRUE

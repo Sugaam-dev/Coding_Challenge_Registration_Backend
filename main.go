@@ -59,6 +59,7 @@ func main() {
 	}
 
 	notifSvc := notifications.NewService(pool, cfg, logger)
+	notifSvc.SetCache(cache)
 	defer notifSvc.Close()
 	auditSvc := services.NewAuditService(pool, logger)
 	authSvc := services.NewAuthService(pool, cache, cfg, notifSvc, auditSvc, logger)

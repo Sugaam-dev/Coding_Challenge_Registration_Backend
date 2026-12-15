@@ -326,6 +326,8 @@ func NewRouter(d Dependencies) http.Handler {
 					evt.Patch("/submissions/{id}/review", d.Admin.ReviewSubmission)
 					evt.Patch("/inquiries/{id}", d.Admin.UpdateInquiry)
 					evt.With(middleware.RateLimit(d.Cache, "admin_notif", 20, 5*time.Minute, d.Config)).Post("/notifications/send", d.Admin.SendNotification)
+					evt.With(middleware.RateLimit(d.Cache, "admin_notif_retry", 30, 5*time.Minute, d.Config)).Post("/notifications/{id}/retry", d.Admin.RetryNotification)
+					evt.With(middleware.RateLimit(d.Cache, "admin_notif_retry_all", 10, 5*time.Minute, d.Config)).Post("/notifications/retry-failed", d.Admin.RetryFailedNotifications)
 				})
 
 				// Super Admin only: User & Admin account management & force-deletion

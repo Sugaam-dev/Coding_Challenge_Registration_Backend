@@ -322,6 +322,25 @@ func (s *AuthService) VerifyParticipantOTP(ctx context.Context, rawEmail, otpCod
 		}
 	}
 
+	// If a team member was pre-added by a Team Leader in participants, carry over their name & phone automatically.
+	if effName == "" || effPhone == "" {
+		var pName, pPhone string
+		if pErr := tx.QueryRow(ctx, `
+			SELECT COALESCE(full_name, ''), COALESCE(phone, '')
+			FROM participants
+			WHERE LOWER(email) = $1
+			ORDER BY created_at DESC
+			LIMIT 1
+		`, email).Scan(&pName, &pPhone); pErr == nil {
+			if effName == "" && strings.TrimSpace(pName) != "" {
+				effName = strings.TrimSpace(pName)
+			}
+			if effPhone == "" && strings.TrimSpace(pPhone) != "" {
+				effPhone = strings.TrimSpace(pPhone)
+			}
+		}
+	}
+
 	var user models.User
 	var dbName, dbPhone *string
 	err = tx.QueryRow(ctx, `

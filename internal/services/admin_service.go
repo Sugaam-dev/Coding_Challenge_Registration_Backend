@@ -1041,8 +1041,10 @@ func (s *AdminService) AdminUpdatePaymentAccess(ctx context.Context, regID uuid.
 		switch action {
 		case "enable_payment", "extend_deadline":
 			ist := dueAt.In(time.FixedZone("IST", 5*3600+30*60)).Format("02 Jan 2006, 03:04 PM IST")
-			sendToSquad(notifications.TplPaymentUnlocked, map[string]string{
+			// Only the Team Leader (or Solo applicant) can initiate payment — avoid emailing 3 non-paying members during bulk unlocks.
+			s.notif.SendTemplate(ctx, leaderEmail, primaryName, notifications.TplPaymentUnlocked, map[string]string{
 				"registration_code": regCode,
+				"registration_type": reg.RegistrationType,
 				"team_name":         displayTeam,
 				"initial_fee":       fmt.Sprintf("%d", feeAmount),
 				"base_fee":          fmt.Sprintf("%d", reg.InitialBaseFeeINR),
@@ -1092,8 +1094,24 @@ func (s *AdminService) AdminUpdatePaymentAccess(ctx context.Context, regID uuid.
 	}
 
 	realtime.Publish(ctx, s.cache, realtime.ChannelAdmin, "registrations_updated", map[string]interface{}{"registration_id": regID.String()})
-	if reg != nil && reg.TeamLeaderEmail != "" {
-		realtime.Publish(ctx, s.cache, realtime.UserChannel(reg.TeamLeaderEmail), "registration_updated", map[string]interface{}{"registration_id": regID.String()})
+	if reg != nil {
+		seenRT := make(map[string]struct{})
+		if reg.TeamLeaderEmail != "" {
+			norm := strings.ToLower(strings.TrimSpace(reg.TeamLeaderEmail))
+			seenRT[norm] = struct{}{}
+			realtime.Publish(ctx, s.cache, realtime.UserChannel(norm), "registration_updated", map[string]interface{}{"registration_id": regID.String()})
+		}
+		for _, m := range reg.Participants {
+			norm := strings.ToLower(strings.TrimSpace(m.Email))
+			if norm == "" {
+				continue
+			}
+			if _, ok := seenRT[norm]; ok {
+				continue
+			}
+			seenRT[norm] = struct{}{}
+			realtime.Publish(ctx, s.cache, realtime.UserChannel(norm), "registration_updated", map[string]interface{}{"registration_id": regID.String()})
+		}
 	}
 
 	return reg, nil
@@ -1140,13 +1158,13 @@ func (s *AdminService) AdminBulkUpdatePaymentAccess(ctx context.Context, in Bulk
 		res.Succeeded = append(res.Succeeded, id)
 		if shouldEmail && reg != nil {
 			switch action {
-			case "enable_payment", "extend_deadline", "waitlist", "reject":
+			case "waitlist", "reject":
 				cnt := len(reg.Participants)
 				if cnt == 0 {
 					cnt = 1
 				}
 				res.EmailsQueued += cnt
-			case "request_willingness":
+			case "enable_payment", "extend_deadline", "request_willingness":
 				res.EmailsQueued++
 			}
 		}

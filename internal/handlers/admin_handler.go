@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -917,12 +918,17 @@ func (h *AdminHandler) ListNotifications(w http.ResponseWriter, r *http.Request)
 	if limit < 1 || limit > 100 {
 		limit = 25
 	}
-	list, total, err := h.eventSvc.ListNotificationsAdmin(r.Context(), page, limit)
+	statusFilter := q.Get("status")
+	search := q.Get("search")
+	list, total, counts, err := h.eventSvc.ListNotificationsAdmin(r.Context(), statusFilter, search, page, limit)
 	if err != nil {
 		httputil.Error(w, http.StatusInternalServerError, "NOTIFICATIONS_ERROR", "Failed to fetch notifications.")
 		return
 	}
-	httputil.JSONWithMeta(w, http.StatusOK, map[string]interface{}{"notifications": list}, map[string]int{
+	httputil.JSONWithMeta(w, http.StatusOK, map[string]interface{}{
+		"notifications": list,
+		"counts":        counts,
+	}, map[string]int{
 		"page":  page,
 		"limit": limit,
 		"total": total,
@@ -990,6 +996,32 @@ func (h *AdminHandler) SendNotification(w http.ResponseWriter, r *http.Request) 
 		"message": msg,
 	})
 	httputil.JSON(w, http.StatusOK, map[string]interface{}{"result": res})
+}
+
+func (h *AdminHandler) RetryNotification(w http.ResponseWriter, r *http.Request) {
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "INVALID_ID", "Invalid notification ID.")
+		return
+	}
+	res, err := h.notifSvc.RetryByID(r.Context(), id)
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "RETRY_FAILED", err.Error())
+		return
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{"result": res, "message": "Notification queued for immediate resend."})
+}
+
+func (h *AdminHandler) RetryFailedNotifications(w http.ResponseWriter, r *http.Request) {
+	count, err := h.notifSvc.RetryAllFailed(r.Context())
+	if err != nil {
+		httputil.Error(w, http.StatusBadRequest, "RETRY_FAILED", err.Error())
+		return
+	}
+	httputil.JSON(w, http.StatusOK, map[string]interface{}{
+		"retried": count,
+		"message": fmt.Sprintf("%d failed notification(s) queued for resend.", count),
+	})
 }
 
 func (h *AdminHandler) ListCategories(w http.ResponseWriter, r *http.Request) {

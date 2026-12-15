@@ -139,7 +139,15 @@ func (s *AnalyticsService) GetOverview(ctx context.Context) (*OverviewStats, err
 	_ = s.pool.QueryRow(ctx, `
 		SELECT
 			COUNT(*),
-			COUNT(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM registrations r WHERE r.team_leader_user_id = u.id))
+			COUNT(*) FILTER (WHERE NOT EXISTS (
+				SELECT 1 FROM registrations r
+				WHERE r.team_leader_user_id = u.id
+				   OR EXISTS (
+					   SELECT 1 FROM participants p
+					   WHERE p.registration_id = r.id
+					     AND (p.user_id = u.id OR LOWER(p.email) = LOWER(u.email))
+				   )
+			))
 		FROM users u
 	`).Scan(&stats.TotalUsers, &stats.UsersWithoutRegistration)
 
@@ -363,11 +371,20 @@ func (s *AnalyticsService) queryOverviewUsers(ctx context.Context, metric, sub, 
 		Limit:      limit,
 	}
 
+	const userHasRegSQL = `EXISTS (
+		SELECT 1 FROM registrations r
+		WHERE r.team_leader_user_id = u.id
+		   OR EXISTS (
+			   SELECT 1 FROM participants p
+			   WHERE p.registration_id = r.id
+			     AND (p.user_id = u.id OR LOWER(p.email) = LOWER(u.email))
+		   )
+	)`
 	var allUsers, pendingEntryUsers, verifiedUsers int
 	_ = s.pool.QueryRow(ctx, `
 		SELECT
 			COUNT(*),
-			COUNT(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM registrations r WHERE r.team_leader_user_id = u.id)),
+			COUNT(*) FILTER (WHERE NOT `+userHasRegSQL+`),
 			COUNT(*) FILTER (WHERE u.email_verified = TRUE)
 		FROM users u
 	`).Scan(&allUsers, &pendingEntryUsers, &verifiedUsers)
@@ -387,9 +404,9 @@ func (s *AnalyticsService) queryOverviewUsers(ctx context.Context, metric, sub, 
 	var conds []string
 	var args []interface{}
 	if sub == "with_reg" {
-		conds = append(conds, "EXISTS (SELECT 1 FROM registrations r WHERE r.team_leader_user_id = u.id)")
+		conds = append(conds, userHasRegSQL)
 	} else if sub == "without_reg" {
-		conds = append(conds, "NOT EXISTS (SELECT 1 FROM registrations r WHERE r.team_leader_user_id = u.id)")
+		conds = append(conds, "NOT "+userHasRegSQL)
 	}
 	if search != "" {
 		args = append(args, "%"+strings.ToLower(search)+"%")
@@ -404,15 +421,16 @@ func (s *AnalyticsService) queryOverviewUsers(ctx context.Context, metric, sub, 
 		return nil, err
 	}
 
+	const memberMatchSQL = `(r.team_leader_user_id = u.id OR EXISTS (SELECT 1 FROM participants p WHERE p.registration_id = r.id AND (p.user_id = u.id OR LOWER(p.email) = LOWER(u.email))))`
 	offset := (page - 1) * limit
 	args = append(args, limit, offset)
 	rows, err := s.pool.Query(ctx, fmt.Sprintf(`
 		SELECT
 			u.id, u.email, COALESCE(u.full_name, ''), COALESCE(u.phone, ''), u.email_verified, u.created_at,
-			(SELECT COUNT(*) FROM registrations r WHERE r.team_leader_user_id = u.id) AS reg_count,
-			(SELECT COUNT(*) FROM registrations r WHERE r.team_leader_user_id = u.id AND UPPER(r.payment_status) IN ('SUCCESS', 'PAID')) AS paid_count,
-			COALESCE((SELECT r.registration_code FROM registrations r WHERE r.team_leader_user_id = u.id ORDER BY r.created_at DESC LIMIT 1), ''),
-			COALESCE((SELECT r.registration_status FROM registrations r WHERE r.team_leader_user_id = u.id ORDER BY r.created_at DESC LIMIT 1), '')
+			(SELECT COUNT(*) FROM registrations r WHERE `+memberMatchSQL+`) AS reg_count,
+			(SELECT COUNT(*) FROM registrations r WHERE `+memberMatchSQL+` AND UPPER(r.payment_status) IN ('SUCCESS', 'PAID')) AS paid_count,
+			COALESCE((SELECT r.registration_code FROM registrations r WHERE `+memberMatchSQL+` ORDER BY r.created_at DESC LIMIT 1), ''),
+			COALESCE((SELECT r.registration_status FROM registrations r WHERE `+memberMatchSQL+` ORDER BY r.created_at DESC LIMIT 1), '')
 		FROM users u
 		%s
 		ORDER BY u.created_at DESC
