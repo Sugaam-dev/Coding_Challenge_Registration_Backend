@@ -17,6 +17,7 @@ import (
 	"github.com/pmrg/code-for-society/backend/internal/database"
 	"github.com/pmrg/code-for-society/backend/internal/models"
 	"github.com/pmrg/code-for-society/backend/internal/notifications"
+	"github.com/pmrg/code-for-society/backend/internal/realtime"
 )
 
 type AdminService struct {
@@ -1088,6 +1089,11 @@ func (s *AdminService) AdminUpdatePaymentAccess(ctx context.Context, regID uuid.
 			"payment_due_at":  dueAt,
 			"note":            note,
 		}, ip, ua)
+	}
+
+	realtime.Publish(ctx, s.cache, realtime.ChannelAdmin, "registrations_updated", map[string]interface{}{"registration_id": regID.String()})
+	if reg != nil && reg.TeamLeaderEmail != "" {
+		realtime.Publish(ctx, s.cache, realtime.UserChannel(reg.TeamLeaderEmail), "registration_updated", map[string]interface{}{"registration_id": regID.String()})
 	}
 
 	return reg, nil

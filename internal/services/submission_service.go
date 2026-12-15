@@ -11,8 +11,10 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/pmrg/code-for-society/backend/internal/database"
 	"github.com/pmrg/code-for-society/backend/internal/models"
 	"github.com/pmrg/code-for-society/backend/internal/notifications"
+	"github.com/pmrg/code-for-society/backend/internal/realtime"
 )
 
 var (
@@ -38,6 +40,11 @@ type SubmissionService struct {
 	regSvc *RegistrationService
 	notif  *notifications.Service
 	audit  *AuditService
+	cache  database.CacheStore
+}
+
+func (s *SubmissionService) SetCache(c database.CacheStore) {
+	s.cache = c
 }
 
 func NewSubmissionService(pool *pgxpool.Pool, regSvc *RegistrationService, notif *notifications.Service, audit *AuditService) *SubmissionService {
@@ -227,6 +234,10 @@ func (s *SubmissionService) UpsertParticipantSubmission(ctx context.Context, reg
 				"leader_email":      leaderEmail,
 			},
 		)
+	}
+	realtime.Publish(ctx, s.cache, realtime.ChannelAdmin, "submissions_updated", map[string]interface{}{"registration_id": regID.String(), "round_number": in.RoundNumber})
+	if leaderEmail != "" {
+		realtime.Publish(ctx, s.cache, realtime.UserChannel(leaderEmail), "submission_updated", map[string]interface{}{"registration_id": regID.String(), "round_number": in.RoundNumber})
 	}
 	return &sub, nil
 }
@@ -484,5 +495,9 @@ func (s *SubmissionService) ReviewAdmin(ctx context.Context, subID, adminID uuid
 		}, ip, ua)
 	}
 
+	realtime.Publish(ctx, s.cache, realtime.ChannelAdmin, "submissions_updated", map[string]interface{}{"submission_id": subID.String()})
+	for _, r := range recipients {
+		realtime.Publish(ctx, s.cache, realtime.UserChannel(r.email), "submission_updated", map[string]interface{}{"submission_id": subID.String()})
+	}
 	return &sub, nil
 }

@@ -2,6 +2,7 @@ package routes
 
 import (
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -13,6 +14,7 @@ import (
 	"github.com/pmrg/code-for-society/backend/internal/httputil"
 	"github.com/pmrg/code-for-society/backend/internal/middleware"
 	"github.com/pmrg/code-for-society/backend/internal/models"
+	"github.com/pmrg/code-for-society/backend/internal/realtime"
 	"github.com/pmrg/code-for-society/backend/internal/services"
 )
 
@@ -35,7 +37,17 @@ func NewRouter(d Dependencies) http.Handler {
 
 	r.Use(chimw.RequestID)
 	r.Use(middleware.RecoverJSON())
-	r.Use(chimw.Timeout(25 * time.Second))
+	timeout25 := chimw.Timeout(25 * time.Second)
+	r.Use(func(next http.Handler) http.Handler {
+		timed := timeout25(next)
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if strings.HasSuffix(req.URL.Path, "/stream") {
+				next.ServeHTTP(w, req)
+				return
+			}
+			timed.ServeHTTP(w, req)
+		})
+	})
 	if d.Metrics != nil {
 		r.Use(d.Metrics.Middleware)
 	}
@@ -93,6 +105,9 @@ func NewRouter(d Dependencies) http.Handler {
 		api.Group(func(pub chi.Router) {
 			pub.Use(middleware.RateLimit(d.Cache, "global", 180, time.Minute, d.Config))
 			pub.Get("/events/current", d.Public.GetEvent)
+			pub.Get("/events/stream", func(w http.ResponseWriter, r *http.Request) {
+				realtime.ServeSSE(w, r, d.Cache, realtime.ChannelPublic)
+			})
 			pub.Get("/challenges", d.Public.ListChallenges)
 			pub.Get("/challenges/{slug}", d.Public.GetChallenge)
 			pub.Get("/institutions/custom", d.Public.ListCustomInstitutions)
@@ -146,17 +161,27 @@ func NewRouter(d Dependencies) http.Handler {
 		// Protected Participant Registration & Draft routes
 		api.Route("/registrations", func(rr chi.Router) {
 			rr.Use(middleware.RequireParticipant(d.Config, d.AuthService.IsParticipantSessionActive))
-			rr.Use(middleware.RateLimit(d.Cache, "reg_read", 120, time.Minute, d.Config))
-			rr.Get("/draft", d.Registration.GetDraft)
-			rr.With(middleware.RateLimit(d.Cache, "reg_draft", 60, time.Minute, d.Config)).Put("/draft", d.Registration.SaveDraft)
-			rr.With(middleware.RateLimit(d.Cache, "reg_check", 60, time.Minute, d.Config)).Post("/check-participants", d.Registration.CheckParticipants)
-			rr.With(middleware.RateLimit(d.Cache, "reg_submit", 10, 5*time.Minute, d.Config)).Post("/", d.Registration.SubmitRegistration)
-			rr.Get("/me", d.Registration.GetMyRegistrations)
-			rr.Get("/{id}", d.Registration.GetRegistration)
-			rr.With(middleware.RateLimit(d.Cache, "reg_willing", 15, 5*time.Minute, d.Config)).Post("/{id}/willingness", d.Registration.RespondWillingness)
-			rr.With(middleware.RateLimit(d.Cache, "reg_pdf", 15, time.Minute, d.Config)).Get("/{id}/pdf", d.Registration.DownloadConfirmationPDF)
-			rr.Get("/{id}/submissions", d.Registration.ListSubmissions)
-			rr.With(middleware.RateLimit(d.Cache, "reg_sub", 20, 5*time.Minute, d.Config)).Put("/{id}/submissions", d.Registration.UpsertSubmission)
+			rr.Get("/stream", func(w http.ResponseWriter, r *http.Request) {
+				claims, ok := middleware.GetClaims(r.Context())
+				if !ok {
+					httputil.Error(w, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required.")
+					return
+				}
+				realtime.ServeSSE(w, r, d.Cache, realtime.UserChannel(claims.Email))
+			})
+			rr.Group(func(rlim chi.Router) {
+				rlim.Use(middleware.RateLimit(d.Cache, "reg_read", 120, time.Minute, d.Config))
+				rlim.Get("/draft", d.Registration.GetDraft)
+				rlim.With(middleware.RateLimit(d.Cache, "reg_draft", 60, time.Minute, d.Config)).Put("/draft", d.Registration.SaveDraft)
+				rlim.With(middleware.RateLimit(d.Cache, "reg_check", 60, time.Minute, d.Config)).Post("/check-participants", d.Registration.CheckParticipants)
+				rlim.With(middleware.RateLimit(d.Cache, "reg_submit", 10, 5*time.Minute, d.Config)).Post("/", d.Registration.SubmitRegistration)
+				rlim.Get("/me", d.Registration.GetMyRegistrations)
+				rlim.Get("/{id}", d.Registration.GetRegistration)
+				rlim.With(middleware.RateLimit(d.Cache, "reg_willing", 15, 5*time.Minute, d.Config)).Post("/{id}/willingness", d.Registration.RespondWillingness)
+				rlim.With(middleware.RateLimit(d.Cache, "reg_pdf", 15, time.Minute, d.Config)).Get("/{id}/pdf", d.Registration.DownloadConfirmationPDF)
+				rlim.Get("/{id}/submissions", d.Registration.ListSubmissions)
+				rlim.With(middleware.RateLimit(d.Cache, "reg_sub", 20, 5*time.Minute, d.Config)).Put("/{id}/submissions", d.Registration.UpsertSubmission)
+			})
 		})
 
 		// Payment routes
@@ -185,6 +210,9 @@ func NewRouter(d Dependencies) http.Handler {
 			adm.With(middleware.RateLimit(d.Cache, "admin_refresh", 30, time.Minute, d.Config)).Post("/auth/refresh", d.AuthHandler.AdminRefresh)
 			adm.Post("/auth/logout", d.AuthHandler.AdminLogout)
 
+			adm.With(middleware.RequireAdmin(d.Config, d.AuthService.IsAdminSessionActive)).Get("/stream", func(w http.ResponseWriter, r *http.Request) {
+				realtime.ServeSSE(w, r, d.Cache, realtime.ChannelAdmin)
+			})
 			adm.Group(func(prot chi.Router) {
 				prot.Use(middleware.RequireAdmin(d.Config, d.AuthService.IsAdminSessionActive))
 				prot.Use(middleware.RateLimit(d.Cache, "admin_api", 180, time.Minute, d.Config))

@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pmrg/code-for-society/backend/internal/database"
 	"github.com/pmrg/code-for-society/backend/internal/models"
+	"github.com/pmrg/code-for-society/backend/internal/realtime"
 )
 
 var (
@@ -51,6 +52,8 @@ func (s *EventService) invalidateEventCache(ctx context.Context, eventID uuid.UU
 	_ = s.cache.Delete(ctx, cacheKeyPrimaryEvent)
 	_ = s.cache.Delete(ctx, cacheKeyChallenges+eventID.String())
 	_ = s.cache.Delete(ctx, cacheKeyCategories+eventID.String())
+	realtime.Publish(ctx, s.cache, realtime.ChannelPublic, "event_updated", nil)
+	realtime.Publish(ctx, s.cache, realtime.ChannelAdmin, "event_updated", nil)
 }
 
 func (s *EventService) GetPrimaryEvent(ctx context.Context) (*models.Event, error) {
@@ -1185,6 +1188,9 @@ func (s *EventService) SaveContactInquiry(ctx context.Context, name, email, subj
 		INSERT INTO contact_inquiries (name, email, subject, message)
 		VALUES ($1, $2, $3, $4)
 	`, name, email, subject, message)
+	if err == nil {
+		realtime.Publish(ctx, s.cache, realtime.ChannelAdmin, "inquiries_updated", nil)
+	}
 	return err
 }
 
@@ -1261,6 +1267,7 @@ func (s *EventService) UpdateContactInquiryStatus(ctx context.Context, id uuid.U
 		}
 		return nil, err
 	}
+	realtime.Publish(ctx, s.cache, realtime.ChannelAdmin, "inquiries_updated", map[string]interface{}{"inquiry_id": item.ID.String()})
 	return &item, nil
 }
 

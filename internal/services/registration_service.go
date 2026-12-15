@@ -20,8 +20,10 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pmrg/code-for-society/backend/internal/auth"
 	"github.com/pmrg/code-for-society/backend/internal/config"
+	"github.com/pmrg/code-for-society/backend/internal/database"
 	"github.com/pmrg/code-for-society/backend/internal/models"
 	"github.com/pmrg/code-for-society/backend/internal/notifications"
+	"github.com/pmrg/code-for-society/backend/internal/realtime"
 )
 
 var (
@@ -174,7 +176,12 @@ type RegistrationService struct {
 	notif           *notifications.Service
 	audit           *AuditService
 	logger          *slog.Logger
+	cache           database.CacheStore
 	lastExpirySweep atomic.Int64
+}
+
+func (s *RegistrationService) SetCache(c database.CacheStore) {
+	s.cache = c
 }
 
 func NewRegistrationService(pool *pgxpool.Pool, cfg *config.Config, eventSvc *EventService, notif *notifications.Service, audit *AuditService, logger *slog.Logger) *RegistrationService {
@@ -1192,6 +1199,11 @@ func (s *RegistrationService) CreateOrUpdatePendingRegistration(ctx context.Cont
 		"amount":            totalAmount,
 	}, ip, ua)
 
+	realtime.Publish(ctx, s.cache, realtime.ChannelAdmin, "registrations_updated", map[string]interface{}{"registration_id": regID.String()})
+	for _, p := range in.Participants {
+		realtime.Publish(ctx, s.cache, realtime.UserChannel(p.Email), "registration_updated", map[string]interface{}{"registration_id": regID.String()})
+	}
+
 	return s.GetRegistrationByID(ctx, regID)
 }
 
@@ -1578,6 +1590,8 @@ func (s *RegistrationService) RespondWillingness(ctx context.Context, regID uuid
 		"willing_to_pay": normWilling,
 		"note":           trimmedNote,
 	}, ip, ua)
+	realtime.Publish(ctx, s.cache, realtime.ChannelAdmin, "registrations_updated", map[string]interface{}{"registration_id": regID.String()})
+	realtime.Publish(ctx, s.cache, realtime.UserChannel(callerEmail), "registration_updated", map[string]interface{}{"registration_id": regID.String()})
 	return s.GetRegistrationByID(ctx, regID)
 }
 

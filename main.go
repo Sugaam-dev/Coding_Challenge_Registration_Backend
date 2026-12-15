@@ -68,6 +68,9 @@ func main() {
 	analyticsSvc := services.NewAnalyticsService(pool, cache)
 	adminSvc := services.NewAdminService(pool, regSvc, cfg, notifSvc, auditSvc, cache)
 	subSvc := services.NewSubmissionService(pool, regSvc, notifSvc, auditSvc)
+	regSvc.SetCache(cache)
+	paySvc.SetCache(cache)
+	subSvc.SetCache(cache)
 
 	if err := authSvc.BootstrapAdmin(ctx); err != nil {
 		logger.Error("failed to bootstrap admin", "error", err)

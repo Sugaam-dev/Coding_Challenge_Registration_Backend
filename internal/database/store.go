@@ -18,6 +18,8 @@ type CacheStore interface {
 	Get(ctx context.Context, key string) (string, bool, error)
 	Set(ctx context.Context, key string, value string, ttl time.Duration) error
 	Delete(ctx context.Context, key string) error
+	Publish(ctx context.Context, channel string, payload string) error
+	Subscribe(ctx context.Context, channel string) (<-chan string, func(), error)
 	Close() error
 }
 
@@ -121,6 +123,49 @@ func (r *RedisStore) Delete(ctx context.Context, key string) error {
 	return r.client.Del(ctx, key).Err()
 }
 
+func (r *RedisStore) Publish(ctx context.Context, channel, payload string) error {
+	return r.client.Publish(ctx, channel, payload).Err()
+}
+
+func (r *RedisStore) Subscribe(ctx context.Context, channel string) (<-chan string, func(), error) {
+	sub := r.client.Subscribe(ctx, channel)
+	if _, err := sub.Receive(ctx); err != nil {
+		_ = sub.Close()
+		return nil, nil, err
+	}
+	out := make(chan string, 32)
+	done := make(chan struct{})
+	var once sync.Once
+	cancel := func() {
+		once.Do(func() {
+			close(done)
+			_ = sub.Close()
+		})
+	}
+	go func() {
+		defer close(out)
+		defer cancel()
+		msgCh := sub.Channel()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-done:
+				return
+			case msg, ok := <-msgCh:
+				if !ok {
+					return
+				}
+				select {
+				case out <- msg.Payload:
+				default:
+				}
+			}
+		}
+	}()
+	return out, cancel, nil
+}
+
 func (r *RedisStore) Close() error {
 	return r.client.Close()
 }
@@ -136,12 +181,14 @@ type MemoryStore struct {
 	mu      sync.Mutex
 	items   map[string]memEntry
 	windows map[string][]time.Time
+	subs    map[string]map[chan string]struct{}
 }
 
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
 		items:   make(map[string]memEntry),
 		windows: make(map[string][]time.Time),
+		subs:    make(map[string]map[chan string]struct{}),
 	}
 }
 
@@ -216,6 +263,48 @@ func (m *MemoryStore) Delete(ctx context.Context, key string) error {
 	defer m.mu.Unlock()
 	delete(m.items, key)
 	return nil
+}
+
+func (m *MemoryStore) Publish(ctx context.Context, channel, payload string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for ch := range m.subs[channel] {
+		select {
+		case ch <- payload:
+		default:
+		}
+	}
+	return nil
+}
+
+func (m *MemoryStore) Subscribe(ctx context.Context, channel string) (<-chan string, func(), error) {
+	ch := make(chan string, 32)
+	m.mu.Lock()
+	if m.subs[channel] == nil {
+		m.subs[channel] = make(map[chan string]struct{})
+	}
+	m.subs[channel][ch] = struct{}{}
+	m.mu.Unlock()
+
+	var once sync.Once
+	cancel := func() {
+		once.Do(func() {
+			m.mu.Lock()
+			if set := m.subs[channel]; set != nil {
+				delete(set, ch)
+				if len(set) == 0 {
+					delete(m.subs, channel)
+				}
+			}
+			m.mu.Unlock()
+			close(ch)
+		})
+	}
+	go func() {
+		<-ctx.Done()
+		cancel()
+	}()
+	return ch, cancel, nil
 }
 
 func (m *MemoryStore) Close() error {

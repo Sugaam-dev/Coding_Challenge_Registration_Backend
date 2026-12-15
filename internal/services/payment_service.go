@@ -14,9 +14,11 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pmrg/code-for-society/backend/internal/auth"
 	"github.com/pmrg/code-for-society/backend/internal/config"
+	"github.com/pmrg/code-for-society/backend/internal/database"
 	"github.com/pmrg/code-for-society/backend/internal/models"
 	"github.com/pmrg/code-for-society/backend/internal/notifications"
 	"github.com/pmrg/code-for-society/backend/internal/payments"
+	"github.com/pmrg/code-for-society/backend/internal/realtime"
 )
 
 var (
@@ -39,6 +41,11 @@ type PaymentService struct {
 	notif    *notifications.Service
 	audit    *AuditService
 	logger   *slog.Logger
+	cache    database.CacheStore
+}
+
+func (s *PaymentService) SetCache(c database.CacheStore) {
+	s.cache = c
 }
 
 func NewPaymentService(pool *pgxpool.Pool, cfg *config.Config, provider payments.Provider, regSvc *RegistrationService, notif *notifications.Service, audit *AuditService, logger *slog.Logger) *PaymentService {
@@ -859,6 +866,11 @@ func (s *PaymentService) applyPaymentStatusWithCompletion(ctx context.Context, o
 		"tx_id":        txID,
 		"late_payment": latePayment,
 	}, ip, ua)
+
+	realtime.Publish(ctx, s.cache, realtime.ChannelAdmin, "payments_updated", map[string]interface{}{"order_id": orderID})
+	if leaderEmail != "" {
+		realtime.Publish(ctx, s.cache, realtime.UserChannel(leaderEmail), "payment_updated", map[string]interface{}{"order_id": orderID})
+	}
 
 	return pay, reg, nil
 }
